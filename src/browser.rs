@@ -1185,7 +1185,7 @@ impl Web {
             || !node["nodeName"]
                 .as_str()
                 .is_some_and(|name| name.eq_ignore_ascii_case("input"))
-            || !attrs.chunks_exact(2).any(|pair| {
+            || !attrs.as_chunks::<2>().0.iter().any(|pair| {
                 pair[0] == "type"
                     && pair[1]
                         .as_str()
@@ -1196,7 +1196,13 @@ impl Web {
                 "upload target must be an input of type file".into(),
             ));
         }
-        if files.len() > 1 && !attrs.chunks_exact(2).any(|pair| pair[0] == "multiple") {
+        if files.len() > 1
+            && !attrs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| pair[0] == "multiple")
+        {
             return Err(Error::InvalidInput(
                 "upload target does not accept multiple files".into(),
             ));
