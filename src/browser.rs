@@ -502,7 +502,7 @@ pub struct Snapshot {
     pub id: String,
     /// Page URL.
     pub url: String,
-    /// Indented outline; interactive elements carry `[@eN]`.
+    /// Indented outline with control states; interactive lines with refs end in `[@eN]`.
     pub text: String,
     /// Number of refs issued.
     pub refs: usize,
@@ -1805,6 +1805,34 @@ fn check_url(url: &str) -> Result<()> {
     }
 }
 
+fn append_control_states(line: &mut String, properties: &[Value]) {
+    // Chromium sends checked/pressed as string tristates; other states are
+    // JSON booleans. Only ever append fixed tokens, never raw AX data.
+    for (name, on, mixed) in [
+        ("checked", " [checked]", Some(" [checked=mixed]")),
+        ("selected", " [selected]", None),
+        ("disabled", " [disabled]", None),
+        ("expanded", " [expanded]", None),
+        ("pressed", " [pressed]", Some(" [pressed=mixed]")),
+    ] {
+        let Some(property) = properties.iter().find(|p| p["name"] == name) else {
+            continue;
+        };
+        let value = &property["value"]["value"];
+        if value.as_bool() == Some(true) {
+            line.push_str(on);
+        } else if let Some(mixed) = mixed
+            && property["value"]["type"] == "tristate"
+        {
+            match value.as_str() {
+                Some("true") => line.push_str(on),
+                Some("mixed") => line.push_str(mixed),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Render AX nodes as an outline; interactive nodes get refs to their DOM node.
 fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) {
     let by_id: HashMap<&str, &Value> = nodes
@@ -1816,8 +1844,8 @@ fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) 
     let Some(root) = nodes.first() else {
         return (String::new(), refs);
     };
-    let mut stack = vec![(root, 0usize)];
-    while let Some((n, depth)) = stack.pop() {
+    let mut stack = vec![(root, 0usize, false)];
+    while let Some((n, depth, in_text_field)) = stack.pop() {
         if out.len() >= MAX_SNAPSHOT_LINES {
             out.push("… (truncated)".to_string());
             break;
@@ -1826,10 +1854,14 @@ fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) 
         let name = n["name"]["value"].as_str().unwrap_or("").trim();
         let ignored = n["ignored"].as_bool().unwrap_or(false);
         let interactive = INTERACTIVE.contains(&role);
+        let properties = n["properties"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let shown = !ignored
             && (interactive
                 || STRUCTURAL.contains(&role)
-                || (role == "StaticText" && !name.is_empty()));
+                || (role == "StaticText" && !in_text_field && !name.is_empty()));
         let mut child_depth = depth;
         if shown {
             let mut line = format!("{}- {role}", "  ".repeat(depth));
@@ -1837,6 +1869,7 @@ fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) 
                 let short: String = name.chars().take(160).collect();
                 line.push_str(&format!(" {:?}", short));
             }
+            append_control_states(&mut line, properties);
             if interactive && let Some(dom) = n["backendDOMNodeId"].as_i64() {
                 let r = format!("e{}", start + refs.len() + 1);
                 line.push_str(&format!(" [@{r}]"));
@@ -1845,10 +1878,18 @@ fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) 
             out.push(line);
             child_depth += 1;
         }
+        // Chromium copies input values (including masked password text) into
+        // descendant StaticText nodes. Keep field labels and refs, not that text.
+        let in_text_field = in_text_field
+            || matches!(role, "textbox" | "searchbox" | "spinbutton")
+            || (role == "combobox"
+                && properties
+                    .iter()
+                    .any(|p| p["name"] == "editable" && p["value"]["value"] == "plaintext"));
         if let Some(children) = n["childIds"].as_array() {
             for c in children.iter().rev() {
                 if let Some(child) = c.as_str().and_then(|id| by_id.get(id)) {
-                    stack.push((child, child_depth));
+                    stack.push((child, child_depth, in_text_field));
                 }
             }
         }
@@ -2052,6 +2093,113 @@ mod tests {
         assert_eq!(refs.get("e1"), Some(&41));
         assert_eq!(refs.get("e2"), Some(&42));
         assert_eq!(refs.len(), 2);
+    }
+
+    #[test]
+    fn control_states_emit_only_allowlisted_literals() {
+        let props = json!([
+            {"name":"expanded", "value":{"type":"booleanOrUndefined", "value":true}},
+            {"name":"checked", "value":{"type":"tristate", "value":"mixed"}},
+            {"name":"disabled", "value":{"type":"boolean", "value":false}},
+            {"name":"selected", "value":{"type":"string", "value":"true"}},
+            {"name":"pressed", "value":{"type":"tristate", "value":"arbitrary text"}},
+            {"name":"focusable", "value":{"type":"booleanOrUndefined", "value":true}},
+            {"name":"description", "value":{"type":"string", "value":"private text"}}
+        ]);
+        let mut line = String::new();
+        append_control_states(&mut line, props.as_array().unwrap());
+        assert_eq!(line, " [checked=mixed] [expanded]");
+    }
+
+    #[test]
+    fn outline_renders_states_without_changing_refs_or_exposing_values() {
+        let ax_prop = |name: &str, kind: &str, value: Value| json!({"name":name, "value":{"type":kind, "value":value}});
+        let control = |id: i64, role: &str, name: &str, property: Value| {
+            json!({"nodeId":id.to_string(), "role":{"value":role}, "name":{"value":name},
+                   "backendDOMNodeId":40+id, "properties":[property]})
+        };
+        let mut password = control(11, "textbox", "Password", Value::Null);
+        password["value"] = json!({"type":"string", "value":"secret-value"});
+        password["childIds"] = json!(["12"]);
+        let nodes = [
+            json!({"nodeId":"1", "role":{"value":"form"}, "name":{"value":"Settings"},
+                   "childIds":["2","3","4","5","6","7","8","9","10","11","14"]}),
+            control(
+                2,
+                "checkbox",
+                "On",
+                ax_prop("checked", "tristate", json!("true")),
+            ),
+            control(
+                3,
+                "checkbox",
+                "Partial",
+                ax_prop("checked", "tristate", json!("mixed")),
+            ),
+            control(
+                4,
+                "checkbox",
+                "Off",
+                ax_prop("checked", "tristate", json!("false")),
+            ),
+            control(
+                5,
+                "radio",
+                "Radio",
+                ax_prop("checked", "boolean", json!(true)),
+            ),
+            control(
+                6,
+                "option",
+                "Choice",
+                ax_prop("selected", "booleanOrUndefined", json!(true)),
+            ),
+            control(
+                7,
+                "button",
+                "Submit",
+                ax_prop("disabled", "boolean", json!(true)),
+            ),
+            control(
+                8,
+                "combobox",
+                "Menu",
+                ax_prop("expanded", "booleanOrUndefined", json!(true)),
+            ),
+            control(
+                9,
+                "button",
+                "Toggle",
+                ax_prop("pressed", "tristate", json!("true")),
+            ),
+            control(
+                10,
+                "button",
+                "Partial toggle",
+                ax_prop("pressed", "tristate", json!("mixed")),
+            ),
+            password,
+            json!({"nodeId":"12", "role":{"value":"generic"}, "childIds":["13"]}),
+            json!({"nodeId":"13", "role":{"value":"StaticText"}, "name":{"value":"••••"}}),
+            json!({"nodeId":"14", "role":{"value":"StaticText"}, "name":{"value":"Public help"}}),
+        ];
+        let (outline, refs) = render_tree(&nodes, 2);
+        assert_eq!(
+            outline,
+            r#"- form "Settings"
+  - checkbox "On" [checked] [@e3]
+  - checkbox "Partial" [checked=mixed] [@e4]
+  - checkbox "Off" [@e5]
+  - radio "Radio" [checked] [@e6]
+  - option "Choice" [selected] [@e7]
+  - button "Submit" [disabled] [@e8]
+  - combobox "Menu" [expanded] [@e9]
+  - button "Toggle" [pressed] [@e10]
+  - button "Partial toggle" [pressed=mixed] [@e11]
+  - textbox "Password" [@e12]
+  - StaticText "Public help""#
+        );
+        assert_eq!(refs, (3..=12).map(|n| (format!("e{n}"), 39 + n)).collect());
     }
 
     #[test]

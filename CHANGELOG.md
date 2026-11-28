@@ -61,6 +61,8 @@ was never published.
   after a person took and returned control between two observations still
   sees it; the hand-back note is stored before subscribers are notified.
 - Snapshots list out-of-process frames as `Iframe` lines.
+- Browser accessibility snapshots show control states such as `[checked]`,
+  `[selected]`, and `[disabled]` before the existing element ref.
 - The daemon takes a `principal` on every call, gained the new ops, and
   passes browser flags with `--browser-arg`.
 - Browser launch wrappers and isolated environments on `BrowserConfig`

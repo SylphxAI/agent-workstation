@@ -40,6 +40,10 @@ addEventListener('keyup', e => keys.push(['up', e.key, false, performance.now()]
 /// Serves `FORM` at every path (so navigations stay on the fixture), and
 /// sets an HttpOnly cookie.
 async fn serve() -> String {
+    serve_html(FORM).await
+}
+
+async fn serve_html(html: &'static str) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -48,8 +52,8 @@ async fn serve() -> String {
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nset-cookie: sid=abc; HttpOnly; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{FORM}",
-                    FORM.len()
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nset-cookie: sid=abc; HttpOnly; Path=/\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{html}",
+                    html.len()
                 );
                 let _ = s.write_all(resp.as_bytes()).await;
             });
@@ -70,6 +74,56 @@ fn config(profile: &std::path::Path, runtime: &std::path::Path) -> SessionConfig
     cfg.fingerprint_defaults.screen_height = 800;
     cfg.takeover = None;
     cfg
+}
+
+#[tokio::test]
+async fn browser_snapshot_reports_control_states_but_not_field_values() {
+    if !headful() {
+        return;
+    }
+    let url = serve_html(r#"<!doctype html><title>Controls</title>
+        <input id="check" type="checkbox" aria-label="Updates" checked>
+        <input id="mixed" type="checkbox" aria-label="Partial">
+        <input type="radio" aria-label="Daily" checked>
+        <select size="2" aria-label="Regions"><option selected>North</option><option>South</option></select>
+        <button disabled>Submit</button>
+        <button aria-expanded="true">More</button>
+        <button aria-pressed="true">Pin</button>
+        <input aria-label="Query" value="fixture-private-query">
+        <input type="password" aria-label="Password" value="fixture-private-password">
+        <script>document.getElementById('mixed').indeterminate = true;</script>"#).await;
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let sess = DesktopSession::start(config(profile.path(), runtime.path()))
+        .await
+        .unwrap();
+    let a = sess.lease("test").unwrap();
+    a.navigate(&url).await.unwrap();
+
+    let snap = a.snapshot().await.unwrap();
+    for line in [
+        r#"checkbox "Updates" [checked] [@e"#,
+        r#"checkbox "Partial" [checked=mixed] [@e"#,
+        r#"radio "Daily" [checked] [@e"#,
+        r#"option "North" [selected] [@e"#,
+        r#"button "Submit" [disabled] [@e"#,
+        r#"button "More" [expanded] [@e"#,
+        r#"button "Pin" [pressed] [@e"#,
+        r#"textbox "Query" [@e"#,
+        r#"textbox "Password" [@e"#,
+    ] {
+        assert!(snap.text.contains(line), "missing {line}: {}", snap.text);
+    }
+    assert!(!snap.text.contains("fixture-private-"));
+    assert!(!snap.text.contains('•'));
+    a.click(&ref_of(&snap, "Updates")).await.unwrap();
+    let snap = a.snapshot().await.unwrap();
+    assert!(
+        snap.text.contains(r#"checkbox "Updates" [@e"#),
+        "{}",
+        snap.text
+    );
+    sess.close().await;
 }
 
 /// A second DevTools client on the active tab, for observation only.
