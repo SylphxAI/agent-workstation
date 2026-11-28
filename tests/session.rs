@@ -1152,3 +1152,66 @@ async fn detaching_viewer_preserves_live_browser_and_revokes_old_credentials() {
         Err(Error::Closed)
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_input_upload() {
+    if !headful() {
+        return;
+    }
+    let (profile, rt) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desk = DesktopSession::start(config(profile.path(), &rt.path().join("a")))
+        .await
+        .unwrap();
+    let a = desk.lease("agent-a").unwrap();
+    a.navigate(&serve().await).await.unwrap();
+    let mut obs = observer(&a, profile.path()).await;
+    eval(&mut obs, r#"document.body.innerHTML = '<input id="single" type="file" aria-label="Upload document"><input id="many" type="FILE" multiple><input id="text">'; window.changes = 0; single.addEventListener('change', () => changes++);"#).await;
+    let files = [rt.path().join("first.txt"), rt.path().join("second.txt")];
+    std::fs::write(&files[0], "one").unwrap();
+    std::fs::write(&files[1], "two").unwrap();
+    let snap = a.snapshot().await.unwrap();
+    let short = ref_of(&snap, "Upload document");
+    let qualified = format!("@{}:{}", snap.id, short.trim_start_matches('@'));
+    a.set_file_input_files(&qualified, &files[..1])
+        .await
+        .unwrap();
+    a.set_file_input_files(&short, &files[1..]).await.unwrap();
+    assert_eq!(
+        eval(
+            &mut obs,
+            "[single.files[0].name, single.files[0].size, changes]"
+        )
+        .await,
+        json!(["second.txt", 3, 2])
+    );
+    a.set_file_input_files("#many", &files).await.unwrap();
+    assert_eq!(
+        eval(&mut obs, "Array.from(many.files, f => f.name)").await,
+        json!(["first.txt", "second.txt"])
+    );
+    assert!(matches!(
+        a.set_file_input_files("#single", &files).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        a.set_file_input_files("#text", &files[..1]).await,
+        Err(Error::InvalidInput(_))
+    ));
+    let link = rt.path().join("link.txt");
+    std::os::unix::fs::symlink(&files[0], &link).unwrap();
+    assert!(matches!(
+        a.set_file_input_files("#many", &[link]).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        a.set_file_input_files("#many", &[rt.path().to_owned()])
+            .await,
+        Err(Error::InvalidInput(_))
+    ));
+    a.snapshot().await.unwrap();
+    assert!(matches!(
+        a.set_file_input_files(&qualified, &files[..1]).await,
+        Err(Error::StaleRef(_))
+    ));
+    desk.close().await;
+}

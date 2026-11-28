@@ -768,6 +768,15 @@ impl<'a> Agent<'a> {
         self.web().await?.resolve_top_document_ref(target).await
     }
 
+    /// Set caller-owned files on a top-document file input.
+    pub async fn set_file_input_files(
+        &self,
+        target: &str,
+        files: &[std::path::PathBuf],
+    ) -> Result<()> {
+        self.web().await?.set_file_input_files(target, files).await
+    }
+
     /// Visible page text.
     pub async fn read(&self) -> Result<String> {
         self.web().await?.read().await

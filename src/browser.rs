@@ -1137,6 +1137,96 @@ impl Web {
         })
     }
 
+    /// Set the files of a top-document file input, located by explicit snapshot
+    /// ref or CSS selector. Paths must be caller-owned and remain unchanged
+    /// while Chromium reads them; Chromium and this process share the filesystem.
+    pub async fn set_file_input_files(&mut self, target: &str, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            return Err(Error::InvalidInput(
+                "at least one upload file is required".into(),
+            ));
+        }
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let path = std::path::absolute(file)?;
+            let invalid =
+                || Error::InvalidInput("upload requires a regular file without symlinks".into());
+            for (i, ancestor) in path.ancestors().enumerate() {
+                let kind = tokio::fs::symlink_metadata(ancestor)
+                    .await
+                    .map_err(|_| invalid())?
+                    .file_type();
+                if kind.is_symlink() || (i == 0 && !kind.is_file()) {
+                    return Err(invalid());
+                }
+            }
+            paths.push(tokio::fs::canonicalize(path).await.map_err(|_| invalid())?);
+        }
+        let backend = if target.trim_start().starts_with('@') {
+            self.resolve_top_document_ref(target).await?.backend_node_id
+        } else {
+            let frames = self.frames().await?;
+            self.resolve_in(target, Locator::Css(target.trim().into()), &frames)
+                .await?
+                .backend
+        };
+        let described = self
+            .cdp
+            .call("DOM.describeNode", json!({"backendNodeId": backend}))
+            .await?;
+        let node = &described["node"];
+        let attrs = node["attributes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if node["namespaceURI"]
+            .as_str()
+            .is_some_and(|ns| ns != "http://www.w3.org/1999/xhtml")
+            || !node["nodeName"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("input"))
+            || !attrs.as_chunks::<2>().0.iter().any(|pair| {
+                pair[0] == "type"
+                    && pair[1]
+                        .as_str()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("file"))
+            })
+        {
+            return Err(Error::InvalidInput(
+                "upload target must be an input of type file".into(),
+            ));
+        }
+        if files.len() > 1
+            && !attrs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| pair[0] == "multiple")
+        {
+            return Err(Error::InvalidInput(
+                "upload target does not accept multiple files".into(),
+            ));
+        }
+        let files: Vec<&str> = paths
+            .iter()
+            .map(|p| {
+                p.to_str()
+                    .ok_or_else(|| Error::InvalidInput("upload path is not UTF-8".into()))
+            })
+            .collect::<Result<_>>()?;
+        self.cdp
+            .call(
+                "DOM.setFileInputFiles",
+                json!({"backendNodeId": backend, "files": files}),
+            )
+            .await
+            .map_err(|err| match err {
+                Error::Protocol(_) => Error::Protocol("could not set file input".into()),
+                other => other,
+            })?;
+        Ok(())
+    }
+
     /// Click the element `target` names (a ref or a CSS selector). Keys held
     /// with [`Web::key_down`] apply as modifiers.
     pub async fn click(&mut self, target: &str) -> Result<()> {
