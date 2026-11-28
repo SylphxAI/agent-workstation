@@ -760,6 +760,14 @@ impl<'a> Agent<'a> {
         self.web().await?.snapshot().await
     }
 
+    /// Resolve a snapshot ref in the active tab's top document without acting on it.
+    pub async fn resolve_top_document_ref(
+        &self,
+        target: &str,
+    ) -> Result<crate::browser::TopDocumentNode> {
+        self.web().await?.resolve_top_document_ref(target).await
+    }
+
     /// Visible page text.
     pub async fn read(&self) -> Result<String> {
         self.web().await?.read().await

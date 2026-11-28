@@ -688,6 +688,18 @@ struct NodeRef {
     frame: String,
 }
 
+/// A snapshot node in the active tab's top document, for use on another DevTools attachment.
+/// Recheck the frame and loader on that attachment before using the backend ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopDocumentNode {
+    /// DevTools backend DOM node ID.
+    pub backend_node_id: i64,
+    /// DevTools frame ID of the top document.
+    pub frame_id: String,
+    /// DevTools loader ID of the document that owns the node.
+    pub loader_id: String,
+}
+
 /// The refs of the latest snapshot and the documents they point into.
 #[derive(Debug)]
 struct Refs {
@@ -1099,6 +1111,32 @@ impl Web {
         })
     }
 
+    /// Resolve an `@eN` or `@<snapshot>:eN` from the latest snapshot of the active tab.
+    /// Unlike ordinary actions, this rejects refs to child frames and does not act on the node.
+    pub async fn resolve_top_document_ref(&mut self, target: &str) -> Result<TopDocumentNode> {
+        let locator = Locator::parse(target)?;
+        if !target.trim_start().starts_with('@') || !matches!(locator, Locator::Ref { .. }) {
+            return Err(Error::InvalidInput(
+                "expected an explicit snapshot ref".into(),
+            ));
+        }
+        let frames = self.frames().await?;
+        let node = self.resolve_in(target, locator, &frames).await?;
+        if node.frame != frames.main {
+            return Err(Error::StaleRef("ref does not name the top document".into()));
+        }
+        let loader_id = frames
+            .loaders
+            .get(&node.frame)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::StaleRef("top document could not be verified".into()))?;
+        Ok(TopDocumentNode {
+            backend_node_id: node.backend,
+            frame_id: node.frame,
+            loader_id: loader_id.clone(),
+        })
+    }
+
     /// Click the element `target` names (a ref or a CSS selector). Keys held
     /// with [`Web::key_down`] apply as modifiers.
     pub async fn click(&mut self, target: &str) -> Result<()> {
@@ -1429,7 +1467,17 @@ impl Web {
     /// The node `target` names, in a document that is still current.
     async fn resolve(&mut self, target: &str) -> Result<NodeRef> {
         let frames = self.frames().await?;
-        match Locator::parse(target)? {
+        self.resolve_in(target, Locator::parse(target)?, &frames)
+            .await
+    }
+
+    async fn resolve_in(
+        &mut self,
+        target: &str,
+        locator: Locator,
+        frames: &Frames,
+    ) -> Result<NodeRef> {
+        match locator {
             Locator::Css(selector) => {
                 let doc = self
                     .cdp
@@ -1456,7 +1504,7 @@ impl Web {
                     .ok_or_else(|| Error::Protocol("node has no backend id".into()))?;
                 Ok(NodeRef {
                     backend,
-                    frame: frames.main,
+                    frame: frames.main.clone(),
                 })
             }
             Locator::Ref { snapshot, id } => {
