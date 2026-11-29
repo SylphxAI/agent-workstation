@@ -8,8 +8,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::browser::{
-    Browser, BrowserConfig, Cookie, PageImage, Snapshot, Tab, Web, WebAuthnCeremonyLease,
-    WebMcpDiscovery, WebMcpResult,
+    Browser, BrowserConfig, Cookie, InContextFetchResponse, PageImage, Snapshot, Tab, Web,
+    WebAuthnCeremonyLease, WebMcpDiscovery, WebMcpResult,
 };
 #[cfg(target_os = "linux")]
 use crate::compositor::{self, Compositor};
@@ -711,6 +711,49 @@ impl<'a> Agent<'a> {
     /// See [`Web::uninstall_extension`] for idempotency and error behavior.
     pub async fn uninstall_extension(&self, id: &str) -> Result<()> {
         self.web().await?.uninstall_extension(id).await
+    }
+
+    /// Fetch a bounded response in the browser profile under the session lease.
+    /// Lease release, human takeover, or session close cancels the fetch.
+    pub async fn fetch_in_context(
+        &self,
+        url: &str,
+        allowed_hosts: &[&str],
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<InContextFetchResponse> {
+        let mut control = self.session.gate.subscribe();
+        self.session.check(&self.principal)?;
+        let operation = async {
+            let endpoint = self.web().await?.cdp_endpoint().to_owned();
+            crate::browser::in_context_fetch::fetch(
+                &endpoint,
+                url,
+                allowed_hosts,
+                max_bytes,
+                timeout,
+            )
+            .await
+        };
+        let revoked = || {
+            self.session
+                .check(&self.principal)
+                .err()
+                .unwrap_or_else(|| {
+                    Error::Refused("session control changed during in-context fetch".into())
+                })
+        };
+        tokio::select! {
+            biased;
+            _ = control.changed() => Err(revoked()),
+            result = tokio::time::timeout(timeout, operation) => {
+                self.session.check(&self.principal)?;
+                if control.has_changed().unwrap_or(true) {
+                    return Err(revoked());
+                }
+                result.map_err(|_| Error::Timeout("in-context fetch".into()))?
+            },
+        }
     }
 
     /// Navigate the active tab; returns the final URL. Keyboard focus moves

@@ -49,8 +49,9 @@ pub mod wayland;
 pub mod webauthn;
 
 pub use browser::{
-    BrowserConfig, Cookie, Locator, PageImage, Snapshot, Tab, WEBMCP_DEFAULT_TIMEOUT_MS,
-    WEBMCP_MAX_TIMEOUT_MS, WebAuthnCeremonyLease, WebMcpDiscovery, WebMcpResult, WebMcpTool,
+    BrowserConfig, Cookie, InContextFetchResponse, Locator, PageImage, Snapshot, Tab,
+    WEBMCP_DEFAULT_TIMEOUT_MS, WEBMCP_MAX_TIMEOUT_MS, WebAuthnCeremonyLease, WebMcpDiscovery,
+    WebMcpResult, WebMcpTool,
 };
 pub use desktop::{
     Button, DesktopFallbackReason, DesktopFocus, DesktopRect, DesktopSnapshot, DesktopWindow,
