@@ -1269,3 +1269,77 @@ async fn file_input_upload() {
     ));
     desk.close().await;
 }
+
+#[tokio::test]
+async fn manages_unpackaged_extension_and_respects_control_gate() {
+    if !headful() {
+        return;
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let extension = tempfile::tempdir().unwrap();
+    std::fs::write(
+        extension.path().join("manifest.json"),
+        r#"{"manifest_version":3,"name":"Extension fixture","version":"1.0"}"#,
+    )
+    .unwrap();
+    let mut cfg = config(profile.path(), runtime.path());
+    cfg.browser.enable_extension_debugging();
+    let desk = DesktopSession::start(cfg).await.unwrap();
+    let a = desk.lease("first").unwrap();
+    let id = a
+        .load_unpacked_extension(extension.path(), true)
+        .await
+        .unwrap();
+    let mut observer = browser_observer(profile.path()).await;
+    let installed = observer
+        .call("Extensions.getExtensions", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        installed["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ext| ext["id"] == id)
+    );
+
+    desk.gate().take(None);
+    assert!(matches!(
+        a.load_unpacked_extension(extension.path(), false).await,
+        Err(Error::HumanInControl { .. })
+    ));
+    assert!(matches!(
+        a.uninstall_extension(&id).await,
+        Err(Error::HumanInControl { .. })
+    ));
+    desk.gate().release(None);
+    assert!(a.clone().release());
+    assert!(matches!(
+        a.load_unpacked_extension(extension.path(), false).await,
+        Err(Error::Refused(_))
+    ));
+    assert!(matches!(
+        a.uninstall_extension(&id).await,
+        Err(Error::Refused(_))
+    ));
+    let b = desk.lease("second").unwrap();
+    assert!(matches!(
+        a.uninstall_extension(&id).await,
+        Err(Error::Leased { .. })
+    ));
+    b.uninstall_extension(&id).await.unwrap();
+    b.uninstall_extension(&id).await.unwrap();
+    let installed = observer
+        .call("Extensions.getExtensions", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !installed["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ext| ext["id"] == id)
+    );
+    desk.close().await;
+}

@@ -25,7 +25,7 @@ use crate::{Error, Result};
 
 /// Chromium flag required for CDP `Extensions.loadUnpacked` / `Extensions.uninstall`
 /// used by origin-bound WebAuthn ceremony leases.
-pub const WEBAUTHN_PROXY_EXTENSION_FLAG: &str = "--enable-unsafe-extension-debugging";
+pub const WEBAUTHN_PROXY_EXTENSION_FLAG: &str = crate::BrowserConfig::EXTENSION_DEBUGGING_FLAG;
 
 /// Default bounded TTL for an origin-bound WebAuthn ceremony lease.
 pub const DEFAULT_WEBAUTHN_CEREMONY_TIMEOUT: Duration = Duration::from_secs(30);
