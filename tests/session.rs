@@ -1451,16 +1451,45 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     let early_origin = format!("http://{}", hints.local_addr().unwrap());
     let early = format!("{early_origin}/package");
     let hinted = format!("{origin}/outside");
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                return request;
+            }
+            request.extend_from_slice(&chunk[..n]);
+        }
+        request
+    }
     let hints_server = tokio::spawn(async move {
-        let (mut socket, _) = hints.accept().await.unwrap();
-        let mut request = [0_u8; 4096];
-        let n = socket.read(&mut request).await.unwrap();
-        assert!(request[..n].starts_with(b"GET /package "));
-        socket.write_all(format!(
-            "HTTP/1.1 103 Early Hints\r\nLink: <{hinted}>; rel=preload; as=script\r\n\r\n\
-             HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
-        ).as_bytes()).await.unwrap();
-        socket.write_all(BINARY).await.unwrap();
+        // Chrome may preconnect; ignore an unused socket.
+        loop {
+            let (mut socket, _) = hints.accept().await.unwrap();
+            if !read_request(&mut socket)
+                .await
+                .starts_with(b"GET /package ")
+            {
+                continue;
+            }
+            socket.write_all(format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: <{hinted}>; rel=preload; as=script\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+            socket.write_all(BINARY).await.unwrap();
+            break;
+        }
+    });
+    let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken_origin = format!("http://{}", broken.local_addr().unwrap());
+    let broken_server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = broken.accept().await {
+            tokio::spawn(async move {
+                // Drop the socket after reading the request, without responding.
+                read_request(&mut socket).await;
+            });
+        }
     });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let profile = tempfile::tempdir().unwrap();
@@ -1519,6 +1548,28 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
         assert_eq!(target_count(&mut cdp).await, tabs);
     }
     let deadline = Duration::from_millis(500);
+    let failure = agent
+        .fetch_in_context(
+            &format!("{broken_origin}/broken"),
+            &broken_origin,
+            &hosts,
+            128,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure, Error::Protocol(ref reason) if reason == "in-context fetch network request failed"),
+        "{failure}"
+    );
+    tokio::time::timeout(deadline, async {
+        assert_eq!(agent.tabs().await.unwrap().len(), tabs);
+        assert_eq!(agent.eval("21 * 2").await.unwrap(), json!(42));
+        assert_eq!(target_count(&mut cdp).await, tabs);
+    })
+    .await
+    .expect("live browser should recover from a network error within 500ms");
+    broken_server.abort();
     let error = agent
         .fetch_in_context(&format!("{origin}/stall"), &origin, &hosts, 128, deadline)
         .await
@@ -1534,7 +1585,9 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     .await
     .expect("live browser and disposable target should recover within 500ms");
     // Drain the notification from the timeout case before testing revocation.
-    stalled.notified().await;
+    tokio::time::timeout(timeout, stalled.notified())
+        .await
+        .unwrap();
     assert_eq!(unexpected.load(Ordering::SeqCst), 0);
     assert!(agent.read().await.unwrap().contains("signed in"));
 
