@@ -1343,3 +1343,207 @@ async fn manages_unpackaged_extension_and_respects_control_gate() {
     );
     desk.close().await;
 }
+
+#[tokio::test]
+async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
+    if !headful() {
+        return;
+    }
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        http::{HeaderMap, StatusCode, header},
+        response::{IntoResponse, Redirect},
+        routing::get,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Notify;
+    const BINARY: &[u8] = &[0, 255, 128, 65];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = format!("http://{address}");
+    let unexpected = Arc::new(AtomicUsize::new(0));
+    let stalled = Arc::new(Notify::new());
+    let router = Router::new()
+        .route(
+            "/login",
+            get(|| async {
+                (
+                    [(
+                        header::SET_COOKIE,
+                        "sid=fixture; HttpOnly; Path=/; SameSite=Strict",
+                    )],
+                    "signed in",
+                )
+            }),
+        )
+        .route(
+            "/start",
+            get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/binary")]) }),
+        )
+        .route(
+            "/binary",
+            get(|headers: HeaderMap| async move {
+                if headers
+                    .get(header::COOKIE)
+                    .and_then(|value| value.to_str().ok())
+                    != Some("sid=fixture")
+                {
+                    return (StatusCode::UNAUTHORIZED, "sign in").into_response();
+                }
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=fixture.bin",
+                        ),
+                    ],
+                    BINARY,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/redirect",
+            get(move || async move {
+                Redirect::temporary(&format!("http://localhost:{}/outside", address.port()))
+            }),
+        )
+        .route(
+            "/outside",
+            get({
+                let unexpected = unexpected.clone();
+                move || async move {
+                    unexpected.fetch_add(1, Ordering::SeqCst);
+                    "unexpected"
+                }
+            }),
+        )
+        .route(
+            "/chunked",
+            get(|| async {
+                Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+                    Bytes::from_static(BINARY),
+                )]))
+            }),
+        )
+        .route(
+            "/stall",
+            get({
+                let stalled = stalled.clone();
+                move || async move {
+                    stalled.notify_one();
+                    std::future::pending::<&'static str>().await
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let sess = DesktopSession::start(config(profile.path(), runtime.path()))
+        .await
+        .unwrap();
+    let agent = sess.lease("fetch").unwrap();
+    let mut cdp = browser_observer(profile.path()).await;
+    async fn target_count(cdp: &mut Cdp) -> usize {
+        cdp.call("Target.getTargets", json!({"filter":[{}]}))
+            .await
+            .unwrap()["targetInfos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|target| matches!(target["type"].as_str(), Some("page" | "other")))
+            .count()
+    }
+    let tabs = target_count(&mut cdp).await;
+    let hosts = ["127.0.0.1"];
+    let timeout = Duration::from_secs(5);
+    let start = format!("{origin}/start");
+    let unauth = agent
+        .fetch_in_context(&start, &hosts, 128, timeout)
+        .await
+        .unwrap();
+    assert_eq!(unauth.status, 401);
+    agent.navigate(&format!("{origin}/login")).await.unwrap();
+    let response = agent
+        .fetch_in_context(&start, &hosts, BINARY.len(), timeout)
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, BINARY);
+    assert_eq!(response.final_url, format!("{origin}/binary"));
+    assert_eq!(
+        response.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(target_count(&mut cdp).await, tabs);
+    for (path, limit) in [("/redirect", 128), ("/binary", 3), ("/chunked", 3)] {
+        let error = agent
+            .fetch_in_context(&format!("{origin}{path}"), &hosts, limit, timeout)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{path}: {error}");
+        assert_eq!(target_count(&mut cdp).await, tabs);
+    }
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
+    assert!(agent.read().await.unwrap().contains("signed in"));
+
+    let stalled_url = format!("{origin}/stall");
+    let (result, ()) = tokio::join!(
+        agent.fetch_in_context(&stalled_url, &hosts, 128, timeout),
+        async {
+            tokio::time::timeout(timeout, stalled.notified())
+                .await
+                .unwrap();
+            assert_eq!(target_count(&mut cdp).await, tabs + 1);
+            assert!(sess.release("fetch"));
+        }
+    );
+    assert!(matches!(result, Err(Error::Refused(_))));
+    assert!(matches!(
+        agent.fetch_in_context(&start, &hosts, 128, timeout).await,
+        Err(Error::Refused(_))
+    ));
+    tokio::time::timeout(timeout, async {
+        while target_count(&mut cdp).await != tabs {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let agent = sess.lease("fetch").unwrap();
+    let (result, ()) = tokio::join!(
+        agent.fetch_in_context(&stalled_url, &hosts, 128, timeout),
+        async {
+            tokio::time::timeout(timeout, stalled.notified())
+                .await
+                .unwrap();
+            sess.gate().take(None);
+        }
+    );
+    assert!(matches!(result, Err(Error::HumanInControl { .. })));
+    assert!(matches!(
+        agent.fetch_in_context(&start, &hosts, 128, timeout).await,
+        Err(Error::HumanInControl { .. })
+    ));
+    tokio::time::timeout(timeout, async {
+        while target_count(&mut cdp).await != tabs {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The disallowed host is actually reachable in this browser.
+    sess.gate().release(None);
+    agent
+        .navigate(&format!("http://localhost:{}/outside", address.port()))
+        .await
+        .unwrap();
+    assert_eq!(unexpected.load(Ordering::SeqCst), 1);
+    sess.close().await;
+    server.abort();
+}

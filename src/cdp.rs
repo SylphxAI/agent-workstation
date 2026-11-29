@@ -137,20 +137,7 @@ impl Cdp {
                 return Err(Error::DialogOpen);
             }
         }
-        self.next_id += 1;
-        let id = self.next_id;
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session_id {
-            msg["sessionId"] = json!(s);
-        }
-        if let Err(e) = self.ws.send(Message::Text(msg.to_string().into())).await {
-            self.healthy = false;
-            return Err(if private {
-                Error::protocol(format!("{method}: send failed"))
-            } else {
-                Error::protocol(format!("{method}: send failed: {e}"))
-            });
-        }
+        let id = self.send_command(session_id, method, params).await?;
         let wait = async {
             loop {
                 let v = self.read_one().await.map_err(|e| {
@@ -195,6 +182,40 @@ impl Cdp {
         tokio::time::timeout(timeout, wait)
             .await
             .map_err(|_| Error::Timeout(format!("{method} reply")))?
+    }
+
+    /// Send without awaiting the reply, for a dedicated session whose events
+    /// must be handled before the command can finish.
+    pub(crate) async fn send_command(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<u64> {
+        let private = method.starts_with("WebAuthn.") || method == "Page.handleJavaScriptDialog";
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session_id {
+            msg["sessionId"] = json!(s);
+        }
+        if let Err(e) = self.ws.send(Message::Text(msg.to_string().into())).await {
+            self.healthy = false;
+            return Err(if private {
+                Error::protocol(format!("{method}: send failed"))
+            } else {
+                Error::protocol(format!("{method}: send failed: {e}"))
+            });
+        }
+        Ok(id)
+    }
+
+    /// Read buffered events or a raw reply to a command sent without waiting.
+    pub(crate) async fn next_message(&mut self) -> Result<Value> {
+        match self.events.pop_front() {
+            Some(event) => Ok(event),
+            None => self.read_one().await,
+        }
     }
 
     /// Next event (buffered first), waiting up to `timeout`.

@@ -23,10 +23,12 @@ use crate::error::{Error, Result};
 use crate::fingerprint::Fingerprint;
 
 mod extensions;
+pub(crate) mod in_context_fetch;
 mod keys;
 mod webauthn;
 pub(crate) mod webauthn_proxy;
 mod webmcp;
+pub use in_context_fetch::InContextFetchResponse;
 pub use webauthn_proxy::WebAuthnCeremonyLease;
 pub use webmcp::{
     WEBMCP_DEFAULT_TIMEOUT_MS, WEBMCP_MAX_TIMEOUT_MS, WebMcpDiscovery, WebMcpResult, WebMcpTool,
@@ -904,6 +906,26 @@ impl Web {
                 }
             })
             .collect())
+    }
+
+    /// Fetch using this browser profile's credentials, without rendering the response.
+    /// Each hop must match the exact or *.suffix host allowlist. Only HTTPS and
+    /// explicitly listed loopback HTTP hosts are accepted. A 401 is returned as
+    /// a terminal response, not retried. Normal browser cookie and network
+    /// policies still apply. Requires Chromium support for hidden targets and
+    /// streaming Fetch; it does not buffer an entire response as a fallback.
+    pub async fn fetch_in_context(
+        &self,
+        url: &str,
+        allowed_hosts: &[&str],
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<InContextFetchResponse> {
+        in_context_fetch::fetch(self.cdp.endpoint(), url, allowed_hosts, max_bytes, timeout).await
+    }
+
+    pub(crate) fn cdp_endpoint(&self) -> &str {
+        self.cdp.endpoint()
     }
 
     /// Open a tab at `url` and make it active.
