@@ -715,9 +715,11 @@ impl<'a> Agent<'a> {
 
     /// Fetch a bounded response in the browser profile under the session lease.
     /// Lease release, human takeover, or session close cancels the fetch.
+    /// See the Web method for bootstrap requirements.
     pub async fn fetch_in_context(
         &self,
         url: &str,
+        bootstrap_origin: &str,
         allowed_hosts: &[&str],
         max_bytes: usize,
         timeout: Duration,
@@ -729,6 +731,7 @@ impl<'a> Agent<'a> {
             crate::browser::in_context_fetch::fetch(
                 &endpoint,
                 url,
+                bootstrap_origin,
                 allowed_hosts,
                 max_bytes,
                 timeout,
