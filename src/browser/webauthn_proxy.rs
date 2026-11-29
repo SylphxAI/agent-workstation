@@ -32,9 +32,9 @@ use tokio::time::Instant;
 use crate::cdp::Cdp;
 use crate::gate::ControlGate;
 use crate::webauthn::{
-    WEBAUTHN_PROXY_EXTENSION_FLAG, WebAuthnCeremonyLeaseConfig, WebAuthnCeremonyOutcome,
-    WebAuthnCeremonyScope, WebAuthnDenyReason, WebAuthnDomError, WebAuthnOperation,
-    WebAuthnProxyResponse, WebAuthnSigner, validate_proxy_request,
+    WebAuthnCeremonyLeaseConfig, WebAuthnCeremonyOutcome, WebAuthnCeremonyScope,
+    WebAuthnDenyReason, WebAuthnDomError, WebAuthnOperation, WebAuthnProxyResponse, WebAuthnSigner,
+    validate_proxy_request,
 };
 use crate::{Error, Result};
 
@@ -388,34 +388,12 @@ async fn arm_lease_inner(
         }
     };
 
-    let loaded = browser_cdp
-        .call_in(
-            None,
-            "Extensions.loadUnpacked",
-            json!({
-                "path": extension_dir.to_string_lossy(),
-                "enableInIncognito": true,
-            }),
-            READY_TIMEOUT,
-        )
-        .await;
+    let loaded = match super::extensions::extension_dir(&extension_dir) {
+        Ok(path) => super::extensions::load(&mut browser_cdp, &path, true, READY_TIMEOUT).await,
+        Err(err) => Err(err),
+    };
     let extension_id = match loaded {
-        Ok(value) => match value["id"].as_str() {
-            Some(id) if !id.is_empty() => id.to_owned(),
-            _ => {
-                cleanup_failed_arm(
-                    shutdown_tx,
-                    server_task,
-                    &extension_dir,
-                    None,
-                    &cdp_endpoint,
-                )
-                .await;
-                return Err(Error::protocol(
-                    "Extensions.loadUnpacked returned no extension id",
-                ));
-            }
-        },
+        Ok(id) => id,
         Err(err) => {
             cleanup_failed_arm(
                 shutdown_tx,
@@ -425,12 +403,6 @@ async fn arm_lease_inner(
                 &cdp_endpoint,
             )
             .await;
-            let text = err.to_string();
-            if text.contains("Method not available") || text.contains("wasn't found") {
-                return Err(Error::Unsupported(format!(
-                    "origin-bound WebAuthn ceremony lease requires Chromium launched with {WEBAUTHN_PROXY_EXTENSION_FLAG}"
-                )));
-            }
             return Err(err);
         }
     };
@@ -552,30 +524,13 @@ async fn uninstall_extension(
     cdp_endpoint: &str,
     extension_id: &str,
 ) -> Result<()> {
-    let call_result = if let Some(cdp) = existing_cdp {
-        cdp.call_in(
-            None,
-            "Extensions.uninstall",
-            json!({ "id": extension_id }),
-            UNINSTALL_TIMEOUT,
-        )
-        .await
+    if let Some(cdp) = existing_cdp {
+        super::extensions::uninstall(cdp, extension_id, UNINSTALL_TIMEOUT).await
     } else {
         let Ok(mut cdp) = Cdp::connect(cdp_endpoint).await else {
             return Ok(());
         };
-        cdp.call_in(
-            None,
-            "Extensions.uninstall",
-            json!({ "id": extension_id }),
-            UNINSTALL_TIMEOUT,
-        )
-        .await
-    };
-    match call_result {
-        Ok(_) => Ok(()),
-        Err(err) if err.to_string().contains("could not find extension") => Ok(()),
-        Err(err) => Err(err),
+        super::extensions::uninstall(&mut cdp, extension_id, UNINSTALL_TIMEOUT).await
     }
 }
 

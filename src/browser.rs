@@ -22,6 +22,7 @@ use crate::cdp::Cdp;
 use crate::error::{Error, Result};
 use crate::fingerprint::Fingerprint;
 
+mod extensions;
 mod keys;
 mod webauthn;
 pub(crate) mod webauthn_proxy;
@@ -59,6 +60,9 @@ pub struct BrowserConfig {
 }
 
 impl BrowserConfig {
+    /// Launch flag that enables the CDP Extensions domain in Chromium.
+    pub const EXTENSION_DEBUGGING_FLAG: &str = "--enable-unsafe-extension-debugging";
+
     /// A direct-launch config for `binary` with inherited environment and no extras.
     pub fn new(binary: impl Into<PathBuf>) -> Self {
         Self {
@@ -74,7 +78,13 @@ impl BrowserConfig {
     /// Enable CDP unpacked-extension loading required by origin-bound WebAuthn
     /// ceremony leases ([`Web::arm_webauthn_ceremony`]).
     pub fn enable_webauthn_proxy(&mut self) -> &mut Self {
-        let flag = crate::WEBAUTHN_PROXY_EXTENSION_FLAG;
+        self.enable_extension_debugging()
+    }
+
+    /// Opt in to CDP extension management (off by default). Only enable this
+    /// on caller-controlled profiles with a trusted DevTools endpoint.
+    pub fn enable_extension_debugging(&mut self) -> &mut Self {
+        let flag = Self::EXTENSION_DEBUGGING_FLAG;
         if !self.extra_args.iter().any(|arg| arg == flag) {
             self.extra_args.push(flag.to_owned());
         }
@@ -2213,7 +2223,14 @@ mod tests {
     #[test]
     fn enable_webauthn_proxy_appends_extension_debugging_flag_once() {
         let mut cfg = BrowserConfig::new("/usr/bin/chromium");
-        cfg.enable_webauthn_proxy().enable_webauthn_proxy();
+        assert!(cfg.extra_args.is_empty());
+        cfg.enable_extension_debugging()
+            .enable_webauthn_proxy()
+            .enable_extension_debugging();
+        assert_eq!(
+            BrowserConfig::EXTENSION_DEBUGGING_FLAG,
+            crate::WEBAUTHN_PROXY_EXTENSION_FLAG
+        );
         let matches = cfg
             .extra_args
             .iter()

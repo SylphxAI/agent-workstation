@@ -1,6 +1,6 @@
 //! One desktop session.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -693,6 +693,25 @@ impl<'a> Agent<'a> {
     }
 
     // ---- web operations -------------------------------------------------
+
+    /// Load a trusted unpacked extension into this browser while holding the lease.
+    /// See [`Web::load_unpacked_extension`] for launch and path requirements.
+    pub async fn load_unpacked_extension(
+        &self,
+        path: &Path,
+        enable_in_incognito: bool,
+    ) -> Result<String> {
+        self.web()
+            .await?
+            .load_unpacked_extension(path, enable_in_incognito)
+            .await
+    }
+
+    /// Uninstall an unpacked extension while holding the lease.
+    /// See [`Web::uninstall_extension`] for idempotency and error behavior.
+    pub async fn uninstall_extension(&self, id: &str) -> Result<()> {
+        self.web().await?.uninstall_extension(id).await
+    }
 
     /// Navigate the active tab; returns the final URL. Keyboard focus moves
     /// into the page.
