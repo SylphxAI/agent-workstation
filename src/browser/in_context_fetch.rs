@@ -65,9 +65,19 @@ fn validate(url: &Url, hosts: &[&str], require_https: bool) -> Result<()> {
     Ok(())
 }
 
+fn origin_url(text: &str, hosts: &[&str], require_https: bool) -> Result<Url> {
+    let origin = Url::parse(text).map_err(|_| refused())?;
+    validate(&origin, hosts, require_https)?;
+    if origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
+        return Err(refused());
+    }
+    Ok(origin)
+}
+
 pub(crate) async fn fetch(
     endpoint: &str,
     url: &str,
+    bootstrap_origin: &str,
     hosts: &[&str],
     max_bytes: usize,
     timeout: Duration,
@@ -75,24 +85,25 @@ pub(crate) async fn fetch(
     let mut url = Url::parse(url).map_err(|_| refused())?;
     validate(&url, hosts, false)?;
     url.set_fragment(None);
+    let bootstrap = origin_url(bootstrap_origin, hosts, url.scheme() == "https")?;
+    validate(&url, hosts, bootstrap.scheme() == "https")?;
     tokio::time::timeout(timeout, async {
         // This connection owns the hidden target. Disconnect also cleans up
         // if creation is cancelled before the id is received.
         let cdp = Cdp::connect_bounded(endpoint, Some(256 * 1024)).await?;
         let mut target = Target::new(cdp, timeout).await?;
-        let response = target.run(&url, hosts, max_bytes).await;
-        target.close().await?;
-        response
+        let response = target.run(&bootstrap, &url, hosts, max_bytes).await;
+        let cleanup = target.close().await;
+        response.and_then(|response| cleanup.map(|()| response))
     })
     .await
     .map_err(|_| Error::Timeout("in-context fetch".into()))?
 }
 
 struct Target {
-    cdp: Option<Cdp>,
+    cdp: Cdp,
     id: String,
     session: String,
-    stream: Option<String>,
     timeout: Duration,
 }
 
@@ -109,29 +120,22 @@ impl Target {
             )
             .await?;
         let mut target = Self {
-            cdp: Some(cdp),
+            cdp,
             id: field(&created, "targetId")?.to_owned(),
             session: String::new(),
-            stream: None,
             timeout,
         };
         let params = json!({"targetId":target.id,"flatten":true});
         let attached = target
-            .cdp()
+            .cdp
             .call_in(None, "Target.attachToTarget", params, timeout)
             .await?;
         target.session = field(&attached, "sessionId")?.to_owned();
         Ok(target)
     }
 
-    fn cdp(&mut self) -> &mut Cdp {
-        self.cdp.as_mut().expect("target connection available")
-    }
-
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.cdp
-            .as_mut()
-            .expect("target connection available")
             .call_in(Some(&self.session), method, params, self.timeout)
             .await
             // Backend diagnostics may echo arguments or response data.
@@ -140,27 +144,94 @@ impl Target {
 
     async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
         self.cdp
-            .as_mut()
-            .expect("target connection available")
             .send_command(Some(&self.session), method, params)
             .await
             .map_err(|_| Error::protocol(format!("in-context fetch: {method} send failed")))
     }
 
-    async fn close(&mut self) -> Result<()> {
-        close(
-            self.cdp.as_mut().expect("target connection available"),
-            &self.id,
-            &self.session,
-            self.stream.as_deref(),
-        )
-        .await?;
-        self.cdp.take();
+    async fn close(mut self) -> Result<()> {
+        tokio::time::timeout(CLEANUP, async {
+            let result = self
+                .cdp
+                .call_in(
+                    None,
+                    "Target.closeTarget",
+                    json!({"targetId":self.id}),
+                    CLEANUP,
+                )
+                .await
+                .map_err(|_| Error::protocol("in-context fetch: Target.closeTarget failed"))?;
+            if result["success"] != true {
+                return Err(Error::protocol("in-context fetch target was not closed"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Timeout("in-context fetch cleanup".into()))?
+    }
+
+    // No real document is loaded: a navigation can otherwise process HTTP 103
+    // preloads outside the Fetch interceptor. The caller supplies a compatible
+    // web origin; some request hosts (e.g. browser stores) are privileged as
+    // documents and must only be contacted as subresources.
+    async fn bootstrap(&mut self, origin: &Url) -> Result<()> {
+        let navigate = self
+            .send("Page.navigate", json!({"url":origin.as_str()}))
+            .await?;
+        let mut fulfill = None;
+        let mut navigated = false;
+        let mut fulfilled = false;
+        while !navigated || !fulfilled {
+            let error = || Error::protocol("in-context fetch bootstrap did not commit");
+            let msg = self.cdp.next_message().await.map_err(|_| error())?;
+            if msg["sessionId"] != self.session {
+                continue;
+            }
+            if let Some(id) = msg["id"].as_u64() {
+                if id == navigate {
+                    if fulfill.is_none()
+                        || msg.get("error").is_some()
+                        || msg["result"].get("errorText").is_some()
+                    {
+                        return Err(error());
+                    }
+                    navigated = true;
+                } else if Some(id) == fulfill {
+                    if msg.get("error").is_some() {
+                        return Err(Error::protocol(
+                            "in-context fetch: Fetch.fulfillRequest failed",
+                        ));
+                    }
+                    fulfilled = true;
+                }
+            } else if msg["method"] == "Fetch.requestPaused" {
+                let paused = &msg["params"];
+                if fulfill.is_some()
+                    || paused["resourceType"] != "Document"
+                    || paused["request"]["method"] != "GET"
+                    || paused["request"]["url"] != origin.as_str()
+                    || paused.get("responseStatusCode").is_some()
+                    || paused.get("responseErrorReason").is_some()
+                {
+                    return Err(error());
+                }
+                // Read both replies here: a synchronous call waiting for the
+                // fulfill ACK could discard Page.navigate's concurrent reply.
+                fulfill = Some(self.send("Fetch.fulfillRequest", json!({
+                    "requestId":field(paused, "requestId")?,"responseCode":200,"responseHeaders":[
+                        {"name":"Content-Type","value":"text/html; charset=utf-8"},
+                        {"name":"Cache-Control","value":"no-store"},
+                        {"name":"Content-Security-Policy","value":"default-src 'none'; connect-src http: https:"}
+                    ],"body":""
+                })).await?);
+            }
+        }
         Ok(())
     }
 
     async fn run(
         &mut self,
+        origin: &Url,
         initial: &Url,
         hosts: &[&str],
         max_bytes: usize,
@@ -178,42 +249,24 @@ impl Target {
         )
         .await?;
 
-        // Fulfill the navigation locally. A real top-level response could
-        // initiate Early Hints preloads outside the Fetch interceptor.
-        let navigate = self
-            .send("Page.navigate", json!({"url":initial.as_str()}))
+        self.bootstrap(origin).await?;
+        let expression = format!(
+            "void fetch({}, {{credentials:'include',mode:'no-cors'}}).catch(() => {{}})",
+            json!(initial.as_str())
+        );
+        let evaluation = self
+            .call("Runtime.evaluate", json!({"expression":expression}))
             .await?;
-        let mut bootstrap = false;
-        let mut evaluate = None;
-        let mut require_https = initial.scheme() == "https";
+        if evaluation.get("exceptionDetails").is_some() {
+            return Err(Error::protocol("in-context fetch could not start"));
+        }
+        let mut require_https = initial.scheme() == "https" || origin.scheme() == "https";
         loop {
             let msg = self
-                .cdp()
+                .cdp
                 .next_message()
                 .await
                 .map_err(|_| invalid_response())?;
-            if msg["id"].as_u64() == Some(navigate) {
-                if !bootstrap
-                    || msg.get("error").is_some()
-                    || msg["result"].get("errorText").is_some()
-                {
-                    return Err(Error::protocol("in-context fetch bootstrap did not commit"));
-                }
-                let expression = format!(
-                    "void fetch({}, {{credentials:'include',mode:'no-cors'}}).catch(() => {{}})",
-                    json!(initial.as_str())
-                );
-                evaluate = Some(
-                    self.send("Runtime.evaluate", json!({ "expression": expression }))
-                        .await?,
-                );
-            }
-            if let Some(id) = evaluate
-                && msg["id"].as_u64() == Some(id)
-                && (msg.get("error").is_some() || msg["result"].get("exceptionDetails").is_some())
-            {
-                return Err(Error::protocol("in-context fetch could not start"));
-            }
             if msg["sessionId"] != self.session {
                 continue;
             }
@@ -247,19 +300,7 @@ impl Target {
             };
             let response = paused.get("responseStatusCode").is_some()
                 || paused.get("responseErrorReason").is_some();
-            if !bootstrap && !response && &url == initial && paused["resourceType"] == "Document" {
-                self.call("Fetch.fulfillRequest", json!({
-                    "requestId":id,"responseCode":200,"responseHeaders":[
-                        {"name":"Content-Type","value":"text/html; charset=utf-8"},
-                        {"name":"Cache-Control","value":"no-store"},
-                        {"name":"Content-Security-Policy","value":"default-src 'none'; connect-src http: https:"}
-                    ],"body":""
-                })).await?;
-                bootstrap = true;
-                continue;
-            }
-            if evaluate.is_none()
-                || !matches!(paused["resourceType"].as_str(), Some("Fetch" | "XHR"))
+            if !matches!(paused["resourceType"].as_str(), Some("Fetch" | "XHR"))
                 || paused["request"]["method"] != "GET"
             {
                 self.block(id).await?;
@@ -339,11 +380,9 @@ impl Target {
             .call("Fetch.takeResponseBodyAsStream", json!({"requestId":id}))
             .await?;
         let stream = field(&result, "stream")?;
-        self.stream = Some(stream.to_owned());
         let body = self.read_stream(stream, max_bytes).await;
-        self.call("IO.close", json!({"handle":stream})).await?;
-        self.stream = None;
-        body
+        let closed = self.call("IO.close", json!({"handle":stream})).await;
+        body.and_then(|body| closed.map(|_| body))
     }
 
     async fn read_stream(&mut self, stream: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -377,40 +416,6 @@ impl Target {
     }
 }
 
-impl Drop for Target {
-    fn drop(&mut self) {
-        if let Some(mut cdp) = self.cdp.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let id = std::mem::take(&mut self.id);
-            let session = std::mem::take(&mut self.session);
-            let stream = self.stream.take();
-            runtime.spawn(async move {
-                let _ = close(&mut cdp, &id, &session, stream.as_deref()).await;
-            });
-        }
-    }
-}
-
-async fn close(cdp: &mut Cdp, id: &str, session: &str, stream: Option<&str>) -> Result<()> {
-    tokio::time::timeout(CLEANUP, async {
-        if let Some(stream) = stream {
-            let _ = cdp
-                .send_command(Some(session), "IO.close", json!({"handle":stream}))
-                .await;
-        }
-        let result = cdp
-            .call_in(None, "Target.closeTarget", json!({"targetId":id}), CLEANUP)
-            .await?;
-        if result["success"] != true {
-            return Err(Error::protocol("in-context fetch target was not closed"));
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| Error::Timeout("in-context fetch cleanup".into()))?
-}
-
 fn header<'a>(headers: &'a [Value], name: &'a str) -> impl Iterator<Item = &'a str> {
     headers.iter().filter_map(move |h| {
         h["name"]
@@ -431,6 +436,24 @@ fn invalid_response() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_requires_an_allowed_origin_and_respects_https() {
+        let hosts = ["clients2.google.com", "localhost"];
+        assert!(origin_url("https://clients2.google.com", &hosts, true).is_ok());
+        for input in [
+            "https://chrome.google.com/",
+            "https://clients2.google.com/path",
+            "https://clients2.google.com/?query",
+            "https://clients2.google.com/#fragment",
+            "http://localhost/",
+        ] {
+            assert!(matches!(
+                origin_url(input, &hosts, true),
+                Err(Error::Refused(_))
+            ));
+        }
+    }
 
     #[test]
     fn allowlist_has_label_boundaries_and_never_allows_downgrade() {

@@ -914,14 +914,26 @@ impl Web {
     /// a terminal response, not retried. Normal browser cookie and network
     /// policies still apply. Requires Chromium support for hidden targets and
     /// streaming Fetch; it does not buffer an entire response as a fallback.
+    /// Supply an allowed, non-privileged web origin for the synthetic page.
+    /// Use a schemefully same-site origin when the request needs SameSite
+    /// cookies. The origin itself is never fetched over the network.
     pub async fn fetch_in_context(
         &self,
         url: &str,
+        bootstrap_origin: &str,
         allowed_hosts: &[&str],
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<InContextFetchResponse> {
-        in_context_fetch::fetch(self.cdp.endpoint(), url, allowed_hosts, max_bytes, timeout).await
+        in_context_fetch::fetch(
+            self.cdp.endpoint(),
+            url,
+            bootstrap_origin,
+            allowed_hosts,
+            max_bytes,
+            timeout,
+        )
+        .await
     }
 
     pub(crate) fn cdp_endpoint(&self) -> &str {

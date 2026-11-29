@@ -1371,13 +1371,14 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
         .route(
             "/login",
             get(|| async {
-                (
-                    [(
-                        header::SET_COOKIE,
-                        "sid=fixture; HttpOnly; Path=/; SameSite=Strict",
-                    )],
-                    "signed in",
-                )
+                let mut headers = HeaderMap::new();
+                for cookie in [
+                    "strict=fixture; HttpOnly; Path=/; SameSite=Strict",
+                    "lax=fixture; HttpOnly; Path=/; SameSite=Lax",
+                ] {
+                    headers.append(header::SET_COOKIE, cookie.parse().unwrap());
+                }
+                (headers, "signed in")
             }),
         )
         .route(
@@ -1387,10 +1388,13 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
         .route(
             "/binary",
             get(|headers: HeaderMap| async move {
-                if headers
+                let cookies = headers
                     .get(header::COOKIE)
                     .and_then(|value| value.to_str().ok())
-                    != Some("sid=fixture")
+                    .unwrap_or_default();
+                if !["strict=fixture", "lax=fixture"]
+                    .iter()
+                    .all(|name| cookies.split(';').any(|pair| pair.trim() == *name))
                 {
                     return (StatusCode::UNAUTHORIZED, "sign in").into_response();
                 }
@@ -1441,6 +1445,23 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
                 }
             }),
         );
+    // A real navigation could preload a resource from the Link header before
+    // the terminal headers arrive. A subresource fetch must not do so.
+    let hints = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let early_origin = format!("http://{}", hints.local_addr().unwrap());
+    let early = format!("{early_origin}/package");
+    let hinted = format!("{origin}/outside");
+    let hints_server = tokio::spawn(async move {
+        let (mut socket, _) = hints.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let n = socket.read(&mut request).await.unwrap();
+        assert!(request[..n].starts_with(b"GET /package "));
+        socket.write_all(format!(
+            "HTTP/1.1 103 Early Hints\r\nLink: <{hinted}>; rel=preload; as=script\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        socket.write_all(BINARY).await.unwrap();
+    });
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let profile = tempfile::tempdir().unwrap();
     let runtime = tempfile::tempdir().unwrap();
@@ -1464,13 +1485,14 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     let timeout = Duration::from_secs(5);
     let start = format!("{origin}/start");
     let unauth = agent
-        .fetch_in_context(&start, &hosts, 128, timeout)
+        .fetch_in_context(&start, &origin, &hosts, 128, timeout)
         .await
         .unwrap();
     assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.body, b"sign in");
     agent.navigate(&format!("{origin}/login")).await.unwrap();
     let response = agent
-        .fetch_in_context(&start, &hosts, BINARY.len(), timeout)
+        .fetch_in_context(&start, &origin, &hosts, BINARY.len(), timeout)
         .await
         .unwrap();
     assert_eq!(response.status, 200);
@@ -1480,21 +1502,45 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
         response.content_type.as_deref(),
         Some("application/octet-stream")
     );
+    let hints_response = agent
+        .fetch_in_context(&early, &early_origin, &hosts, 128, timeout)
+        .await
+        .unwrap();
+    assert_eq!(hints_response.status, 200);
+    assert_eq!(hints_response.body, BINARY);
+    hints_server.await.unwrap();
     assert_eq!(target_count(&mut cdp).await, tabs);
     for (path, limit) in [("/redirect", 128), ("/binary", 3), ("/chunked", 3)] {
         let error = agent
-            .fetch_in_context(&format!("{origin}{path}"), &hosts, limit, timeout)
+            .fetch_in_context(&format!("{origin}{path}"), &origin, &hosts, limit, timeout)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Refused(_)), "{path}: {error}");
         assert_eq!(target_count(&mut cdp).await, tabs);
     }
+    let deadline = Duration::from_millis(500);
+    let error = agent
+        .fetch_in_context(&format!("{origin}/stall"), &origin, &hosts, 128, deadline)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Timeout(_)), "{error}");
+    tokio::time::timeout(deadline, async {
+        assert_eq!(agent.tabs().await.unwrap().len(), tabs);
+        assert_eq!(agent.eval("21 * 2").await.unwrap(), json!(42));
+        while target_count(&mut cdp).await != tabs {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live browser and disposable target should recover within 500ms");
+    // Drain the notification from the timeout case before testing revocation.
+    stalled.notified().await;
     assert_eq!(unexpected.load(Ordering::SeqCst), 0);
     assert!(agent.read().await.unwrap().contains("signed in"));
 
     let stalled_url = format!("{origin}/stall");
     let (result, ()) = tokio::join!(
-        agent.fetch_in_context(&stalled_url, &hosts, 128, timeout),
+        agent.fetch_in_context(&stalled_url, &origin, &hosts, 128, timeout),
         async {
             tokio::time::timeout(timeout, stalled.notified())
                 .await
@@ -1505,7 +1551,9 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     );
     assert!(matches!(result, Err(Error::Refused(_))));
     assert!(matches!(
-        agent.fetch_in_context(&start, &hosts, 128, timeout).await,
+        agent
+            .fetch_in_context(&start, &origin, &hosts, 128, timeout)
+            .await,
         Err(Error::Refused(_))
     ));
     tokio::time::timeout(timeout, async {
@@ -1517,7 +1565,7 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     .unwrap();
     let agent = sess.lease("fetch").unwrap();
     let (result, ()) = tokio::join!(
-        agent.fetch_in_context(&stalled_url, &hosts, 128, timeout),
+        agent.fetch_in_context(&stalled_url, &origin, &hosts, 128, timeout),
         async {
             tokio::time::timeout(timeout, stalled.notified())
                 .await
@@ -1527,7 +1575,9 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     );
     assert!(matches!(result, Err(Error::HumanInControl { .. })));
     assert!(matches!(
-        agent.fetch_in_context(&start, &hosts, 128, timeout).await,
+        agent
+            .fetch_in_context(&start, &origin, &hosts, 128, timeout)
+            .await,
         Err(Error::HumanInControl { .. })
     ));
     tokio::time::timeout(timeout, async {
