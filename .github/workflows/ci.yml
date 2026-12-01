@@ -34,14 +34,14 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: SylphxAI/.github/.github/workflows/changes.yml@6e0fab5388f5ae44afdd17abb2ec6c9b26f80b0e
+    uses: SylphxAI/.github/.github/workflows/changes.yml@main
     with:
       runner: ubuntu-latest
 
   shared-baseline:
     needs: changes
     if: github.event.repository.visibility == 'public' || needs.changes.outputs.migrations != 'false'
-    uses: SylphxAI/.github/.github/workflows/shared-baseline-check.yml@6e0fab5388f5ae44afdd17abb2ec6c9b26f80b0e
+    uses: SylphxAI/.github/.github/workflows/shared-baseline-check.yml@main
     with:
       migrations: ${{ needs.changes.outputs.migrations }}
 
