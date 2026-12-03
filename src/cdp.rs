@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -51,6 +51,7 @@ pub struct Cdp {
     events: VecDeque<Value>,
     sessions: HashMap<String, String>,
     dialogs: HashMap<String, JavaScriptDialog>,
+    iframe_sessions: HashMap<String, String>,
     healthy: bool,
 }
 
@@ -93,6 +94,7 @@ impl Cdp {
             events: VecDeque::new(),
             sessions: HashMap::new(),
             dialogs: HashMap::new(),
+            iframe_sessions: HashMap::new(),
             healthy: true,
         })
     }
@@ -182,6 +184,84 @@ impl Cdp {
         tokio::time::timeout(timeout, wait)
             .await
             .map_err(|_| Error::Timeout(format!("{method} reply")))?
+    }
+
+    pub(crate) fn has_session(&self, id: &str) -> bool {
+        self.iframe_sessions.contains_key(id) || self.sessions.values().any(|s| s == id)
+    }
+
+    pub(crate) fn iframe_sessions(&self) -> &HashMap<String, String> {
+        &self.iframe_sessions
+    }
+
+    /// Pipeline read-only renderer commands. Skip unknown fields in large replies
+    /// without building an intermediate JSON DOM. Keep regular event and modal handling.
+    pub(crate) async fn read_batch(
+        &mut self,
+        requests: &[(&str, &str, Value)],
+    ) -> Result<Vec<Box<RawValue>>> {
+        #[derive(serde::Deserialize)]
+        struct Reply<'a> {
+            id: Option<u64>,
+            #[serde(borrow)]
+            result: Option<&'a RawValue>,
+            error: Option<Value>,
+        }
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.drain_events().await?;
+        let blocked = |cdp: &Self| {
+            cdp.pending_dialog().is_some()
+                || requests
+                    .iter()
+                    .any(|(s, _, _)| cdp.dialogs.contains_key(*s))
+        };
+        if blocked(self) {
+            return Err(Error::DialogOpen);
+        }
+        let mut pending = HashMap::new();
+        for (index, (session, method, params)) in requests.iter().enumerate() {
+            let id = self
+                .send_command(Some(session), method, params.clone())
+                .await?;
+            pending.insert(id, index);
+        }
+        let wait = async {
+            let mut replies = vec![None; requests.len()];
+            while !pending.is_empty() {
+                let text = self.read_text().await?;
+                let reply: Reply<'_> = serde_json::from_str(&text)
+                    .map_err(|_| Error::protocol("invalid CDP batch reply"))?;
+                if let Some(id) = reply.id {
+                    if let Some(index) = pending.remove(&id) {
+                        if let Some(error) = reply.error {
+                            let message = error["message"].as_str().unwrap_or("error");
+                            return Err(Error::protocol(format!(
+                                "{}: {message}",
+                                requests[index].1
+                            )));
+                        }
+                        replies[index] = reply.result.map(ToOwned::to_owned);
+                    }
+                } else {
+                    let event = self.observe_text(&text)?;
+                    if event.get("method").is_some() {
+                        self.events.push_back(event);
+                    }
+                    if blocked(self) {
+                        return Err(Error::DialogOpen);
+                    }
+                }
+            }
+            replies
+                .into_iter()
+                .map(|r| r.ok_or_else(|| Error::protocol("CDP batch result missing")))
+                .collect()
+        };
+        tokio::time::timeout(CALL_TIMEOUT, wait)
+            .await
+            .map_err(|_| Error::Timeout("CDP renderer batch".into()))?
     }
 
     /// Send without awaiting the reply, for a dedicated session whose events
@@ -391,30 +471,53 @@ impl Cdp {
     }
 
     async fn read_one(&mut self) -> Result<Value> {
+        let text = self.read_text().await?;
+        self.observe_text(&text)
+    }
+
+    fn observe_text(&mut self, text: &str) -> Result<Value> {
+        let mut value: Value = serde_json::from_str(text)
+            .map_err(|e| Error::protocol(format!("bad CDP frame: {e}")))?;
+        let p = &value["params"];
+        match value["method"].as_str() {
+            Some("Target.attachedToTarget") if p["targetInfo"]["type"] == "iframe" => {
+                if let (Some(child), Some(parent)) =
+                    (p["sessionId"].as_str(), value["sessionId"].as_str())
+                {
+                    self.iframe_sessions.insert(child.into(), parent.into());
+                }
+            }
+            Some("Target.detachedFromTarget") => {
+                if let Some(id) = p["sessionId"].as_str() {
+                    self.iframe_sessions.remove(id);
+                }
+            }
+            _ => {}
+        }
+        // WebAuthn emits key-bearing credential events even during ordinary
+        // page evaluations. Export keys only through explicit command replies.
+        if value["method"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("WebAuthn."))
+            && let Some(credential) = value
+                .get_mut("params")
+                .and_then(|params| params.get_mut("credential"))
+                .and_then(Value::as_object_mut)
+        {
+            credential.remove("privateKey");
+            credential.remove("cmtgKeys");
+        }
+        // Never queue dialog payloads (including Closed.userInput).
+        if self.observe_dialog(&value) {
+            return Ok(Value::Null);
+        }
+        Ok(value)
+    }
+
+    async fn read_text(&mut self) -> Result<tokio_tungstenite::tungstenite::Utf8Bytes> {
         loop {
             match self.ws.next().await {
-                Some(Ok(Message::Text(t))) => {
-                    let mut value: Value = serde_json::from_str(&t)
-                        .map_err(|e| Error::protocol(format!("bad CDP frame: {e}")))?;
-                    // WebAuthn emits key-bearing credential events even during ordinary
-                    // page evaluations. Export keys only through explicit command replies.
-                    if value["method"]
-                        .as_str()
-                        .is_some_and(|m| m.starts_with("WebAuthn."))
-                        && let Some(credential) = value
-                            .get_mut("params")
-                            .and_then(|params| params.get_mut("credential"))
-                            .and_then(Value::as_object_mut)
-                    {
-                        credential.remove("privateKey");
-                        credential.remove("cmtgKeys");
-                    }
-                    // Never queue dialog payloads (including Closed.userInput).
-                    if self.observe_dialog(&value) {
-                        return Ok(Value::Null);
-                    }
-                    return Ok(value);
-                }
+                Some(Ok(Message::Text(t))) => return Ok(t),
                 Some(Ok(Message::Close(_))) | None => {
                     self.healthy = false;
                     return Err(Error::protocol("CDP socket closed"));

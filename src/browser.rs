@@ -25,6 +25,9 @@ use crate::fingerprint::Fingerprint;
 mod extensions;
 pub(crate) mod in_context_fetch;
 mod keys;
+mod snapshot;
+use snapshot::{Capture, Frames};
+pub use snapshot::{Overlay, SnapshotDelta};
 mod webauthn;
 pub(crate) mod webauthn_proxy;
 mod webmcp;
@@ -688,8 +691,6 @@ const STRUCTURAL: &[&str] = &[
     "navigation",
     "main",
     "form",
-    // Out-of-process frames show here without their content; reach them
-    // through desktop operations.
     "Iframe",
 ];
 
@@ -698,6 +699,7 @@ const STRUCTURAL: &[&str] = &[
 struct NodeRef {
     backend: i64,
     frame: String,
+    session: String,
 }
 
 /// A snapshot node in the active tab's top document, for use on another DevTools attachment.
@@ -717,15 +719,7 @@ pub struct TopDocumentNode {
 struct Refs {
     id: String,
     nodes: HashMap<String, NodeRef>,
-    /// Loader of every frame the snapshot read, by frame id.
-    loaders: HashMap<String, String>,
-    main_frame: String,
-}
-
-/// The frames of the active tab: frame id → loader id, and the main frame.
-struct Frames {
-    loaders: HashMap<String, String>,
-    main: String,
+    frames: Frames,
 }
 
 /// Web operations over one DevTools connection.
@@ -738,6 +732,7 @@ pub struct Web {
     dropped: Option<String>,
     nonce: String,
     snapshots: u64,
+    capture: Capture,
     /// Keys a page holds down (`key_down` without `key_up`), in press order.
     held: Vec<keys::Key>,
     /// Whether an origin-bound WebAuthn proxy ceremony lease is currently armed.
@@ -851,6 +846,7 @@ impl Web {
             dropped: None,
             nonce: nonce()?,
             snapshots: 0,
+            capture: Capture::default(),
             held: Vec::new(),
             webauthn_proxy_active: Arc::new(AtomicBool::new(false)),
             webmcp_registry: webmcp::random_key()?,
@@ -973,6 +969,7 @@ impl Web {
         for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
             self.cdp.call(domain, json!({})).await?;
         }
+        self.capture.sessions(&mut self.cdp).await?;
         self.focus_page().await
     }
 
@@ -1094,67 +1091,6 @@ impl Web {
             .to_string())
     }
 
-    /// Accessibility snapshot of the main document and its in-process child
-    /// frames. Its refs replace the previous snapshot's and stay valid until
-    /// a newer snapshot or a navigation of the document each points into.
-    pub async fn snapshot(&mut self) -> Result<Snapshot> {
-        self.refs = None;
-        let tree = self.cdp.call("Page.getFrameTree", json!({})).await?;
-        let mut frames = vec![&tree["frameTree"]];
-        let mut text = Vec::new();
-        let mut nodes_by_ref = HashMap::new();
-        let mut loaders = HashMap::new();
-        let main_frame = frame_id(&tree["frameTree"])?;
-        while let Some(frame) = frames.pop() {
-            let id = frame_id(frame)?;
-            loaders.insert(
-                id.clone(),
-                frame["frame"]["loaderId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            );
-            let ax = self
-                .cdp
-                .call("Accessibility.getFullAXTree", json!({"frameId": id}))
-                .await?;
-            let nodes = ax["nodes"].as_array().cloned().unwrap_or_default();
-            let (outline, refs) = render_tree(&nodes, nodes_by_ref.len());
-            text.push(outline);
-            nodes_by_ref.extend(refs.into_iter().map(|(key, backend)| {
-                (
-                    key,
-                    NodeRef {
-                        backend,
-                        frame: id.clone(),
-                    },
-                )
-            }));
-            // Local child frames only. Out-of-process frames are listed by
-            // their `Iframe` node and reached through desktop operations.
-            if let Some(children) = frame["childFrames"].as_array() {
-                frames.extend(children.iter().rev());
-            }
-        }
-        let url = self.current_url().await?;
-        self.snapshots += 1;
-        let id = format!("{}-{}", self.nonce, self.snapshots);
-        let refs = nodes_by_ref.len();
-        self.refs = Some(Refs {
-            id: id.clone(),
-            nodes: nodes_by_ref,
-            loaders,
-            main_frame,
-        });
-        self.dropped = None;
-        Ok(Snapshot {
-            id,
-            url,
-            refs,
-            text: text.join("\n"),
-        })
-    }
-
     /// Resolve an `@eN` or `@<snapshot>:eN` from the latest snapshot of the active tab.
     /// Unlike ordinary actions, this rejects refs to child frames and does not act on the node.
     pub async fn resolve_top_document_ref(&mut self, target: &str) -> Result<TopDocumentNode> {
@@ -1170,9 +1106,8 @@ impl Web {
             return Err(Error::StaleRef("ref does not name the top document".into()));
         }
         let loader_id = frames
-            .loaders
             .get(&node.frame)
-            .filter(|id| !id.is_empty())
+            .map(|f| &f.document.loader_id)
             .ok_or_else(|| Error::StaleRef("top document could not be verified".into()))?;
         Ok(TopDocumentNode {
             backend_node_id: node.backend,
@@ -1276,6 +1211,9 @@ impl Web {
     pub async fn click(&mut self, target: &str) -> Result<()> {
         let node = self.resolve(target).await?;
         let (x, y) = self.center(&node, target).await?;
+        if matches!(Locator::parse(target)?, Locator::Ref { .. }) {
+            self.resolve(target).await?;
+        }
         let modifiers = self.held_modifiers();
         for (kind, count) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
             self.cdp
@@ -1312,8 +1250,8 @@ impl Web {
         let node = self.resolve(target).await?;
         let refused = || Error::Refused("secret field changed or origin did not match".into());
         let world = self
-            .cdp
-            .call(
+            .node_call(
+                &node,
                 "Page.createIsolatedWorld",
                 json!({
                     "frameId": node.frame, "worldName": "credential-fill"
@@ -1323,8 +1261,8 @@ impl Web {
             .map_err(|_| refused())?;
         let context = world["executionContextId"].as_i64().ok_or_else(refused)?;
         let resolved = self
-            .cdp
-            .call(
+            .node_call(
+                &node,
                 "DOM.resolveNode",
                 json!({
                     "backendNodeId": node.backend, "executionContextId": context
@@ -1339,8 +1277,8 @@ impl Web {
         // redirect it even without navigation. This function does not yield or
         // invoke page code until after its checks and native DOM mutation.
         let result = self
-            .cdp
-            .call(
+            .node_call(
+                &node,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object,
@@ -1353,8 +1291,7 @@ impl Web {
             )
             .await;
         let _ = self
-            .cdp
-            .call("Runtime.releaseObject", json!({"objectId": object}))
+            .node_call(&node, "Runtime.releaseObject", json!({"objectId": object}))
             .await;
         let result = result.map_err(|_| Error::Protocol("secret insertion failed".into()))?;
         if result.get("exceptionDetails").is_some() {
@@ -1373,8 +1310,7 @@ impl Web {
     pub async fn focus(&mut self, target: &str) -> Result<()> {
         let node = self.resolve(target).await?;
         self.focus_page().await?;
-        self.cdp
-            .call("DOM.focus", json!({ "backendNodeId": node.backend }))
+        self.node_call(&node, "DOM.focus", json!({ "backendNodeId": node.backend }))
             .await?;
         Ok(())
     }
@@ -1639,6 +1575,7 @@ impl Web {
                 Ok(NodeRef {
                     backend,
                     frame: frames.main.clone(),
+                    session: frames.documents[0].session.clone(),
                 })
             }
             Locator::Ref { snapshot, id } => {
@@ -1660,12 +1597,12 @@ impl Web {
                         refs.id
                     )));
                 }
-                let navigated = frames.main != refs.main_frame
-                    || frames.loaders.get(&frames.main) != refs.loaders.get(&refs.main_frame);
+                let navigated = frames.get(&frames.main) != refs.frames.get(&refs.frames.main);
                 let node = refs.nodes.get(&id).cloned();
-                let frame_navigated = node
-                    .as_ref()
-                    .is_some_and(|n| frames.loaders.get(&n.frame) != refs.loaders.get(&n.frame));
+                let frame_navigated = node.as_ref().is_some_and(|n| {
+                    frames.get(&n.frame).is_none()
+                        || frames.get(&n.frame) != refs.frames.get(&n.frame)
+                });
                 if navigated {
                     self.drop_refs("the page navigated");
                     return Err(Error::StaleRef(format!(
@@ -1686,28 +1623,22 @@ impl Web {
     }
 
     async fn frames(&mut self) -> Result<Frames> {
-        let tree = self.cdp.call("Page.getFrameTree", json!({})).await?;
-        let mut loaders = HashMap::new();
-        let mut stack = vec![&tree["frameTree"]];
-        while let Some(f) = stack.pop() {
-            loaders.insert(
-                frame_id(f)?,
-                f["frame"]["loaderId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            );
-            if let Some(children) = f["childFrames"].as_array() {
-                stack.extend(children);
-            }
-        }
-        Ok(Frames {
-            main: frame_id(&tree["frameTree"])?,
-            loaders,
-        })
+        self.capture.frames(&mut self.cdp).await
+    }
+
+    async fn node_call(&mut self, node: &NodeRef, method: &str, params: Value) -> Result<Value> {
+        self.cdp
+            .call_in(
+                Some(&node.session),
+                method,
+                params,
+                crate::cdp::CALL_TIMEOUT,
+            )
+            .await
     }
 
     fn drop_refs(&mut self, why: &str) {
+        self.capture.reset();
         self.webmcp_discovery = None;
         if self.refs.take().is_some() || self.dropped.is_some() {
             self.dropped = Some(why.to_string());
@@ -1748,8 +1679,7 @@ impl Web {
     }
 
     async fn focus_and_clear(&mut self, node: &NodeRef) -> Result<()> {
-        self.cdp
-            .call("DOM.focus", json!({ "backendNodeId": node.backend }))
+        self.node_call(node, "DOM.focus", json!({ "backendNodeId": node.backend }))
             .await?;
         for (kind, key, code, vk, mods) in [
             ("rawKeyDown", "a", "KeyA", 65, keys::CTRL),
@@ -1769,28 +1699,76 @@ impl Web {
 
     async fn center(&mut self, node: &NodeRef, target: &str) -> Result<(f64, f64)> {
         let _ = self
-            .cdp
-            .call(
+            .node_call(
+                node,
                 "DOM.scrollIntoViewIfNeeded",
                 json!({ "backendNodeId": node.backend }),
             )
             .await;
         let q = self
-            .cdp
-            .call(
+            .node_call(
+                node,
                 "DOM.getContentQuads",
                 json!({ "backendNodeId": node.backend }),
             )
             .await?;
-        let quad = q["quads"][0]
-            .as_array()
-            .filter(|a| a.len() == 8)
-            .ok_or_else(|| Error::NotFound(format!("{target} is not visible")))?;
-        let v: Vec<f64> = quad.iter().map(|n| n.as_f64().unwrap_or(0.0)).collect();
-        Ok((
-            (v[0] + v[2] + v[4] + v[6]) / 4.0,
-            (v[1] + v[3] + v[5] + v[7]) / 4.0,
-        ))
+        let invisible = || Error::NotFound(format!("{target} is not visible"));
+        let quad = point_quad(&q["quads"][0]).ok_or_else(invisible)?;
+        let (mut x, mut y) = (
+            quad.iter().step_by(2).sum::<f64>() / 4.0,
+            quad.iter().skip(1).step_by(2).sum::<f64>() / 4.0,
+        );
+        if self.cdp.session_id() != Some(&node.session) {
+            let frames = self.frames().await?;
+            let chain = frames.chain(&node.frame).ok_or_else(invisible)?;
+            for pair in chain.windows(2) {
+                let (child, parent) = (pair[0], pair[1]);
+                if parent.session == child.session {
+                    continue;
+                }
+                let owner = self
+                    .cdp
+                    .call_in(
+                        Some(&parent.session),
+                        "DOM.getFrameOwner",
+                        json!({"frameId": child.document.id}),
+                        crate::cdp::CALL_TIMEOUT,
+                    )
+                    .await?;
+                let geometry = self
+                    .cdp
+                    .read_batch(&[
+                        (
+                            &parent.session,
+                            "DOM.getBoxModel",
+                            json!({"backendNodeId": owner["backendNodeId"]}),
+                        ),
+                        (&child.session, "Page.getLayoutMetrics", json!({})),
+                    ])
+                    .await?;
+                let model: Value =
+                    serde_json::from_str(geometry[0].get()).map_err(|_| invisible())?;
+                let layout: Value =
+                    serde_json::from_str(geometry[1].get()).map_err(|_| invisible())?;
+                let quad = point_quad(&model["model"]["content"]).ok_or_else(invisible)?;
+                let viewport = &layout["cssLayoutViewport"];
+                let width = viewport["clientWidth"]
+                    .as_f64()
+                    .filter(|w| *w > 0.0)
+                    .ok_or_else(invisible)?;
+                let height = viewport["clientHeight"]
+                    .as_f64()
+                    .filter(|h| *h > 0.0)
+                    .ok_or_else(invisible)?;
+                let (u, v) = (x / width, y / height);
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    return Err(invisible());
+                }
+                let map = |i| quad[i] + (quad[i + 2] - quad[i]) * u + (quad[i + 6] - quad[i]) * v;
+                (x, y) = (map(0), map(1));
+            }
+        }
+        Ok((x, y))
     }
 
     async fn wait_loaded(&mut self) -> Result<()> {
@@ -1825,11 +1803,16 @@ impl Web {
 /// Longest key hold.
 pub const MAX_HOLD: Duration = Duration::from_secs(10);
 
-fn frame_id(tree: &Value) -> Result<String> {
-    tree["frame"]["id"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| Error::Protocol("frame missing id".into()))
+fn point_quad(raw: &Value) -> Option<[f64; 8]> {
+    let xs = raw.as_array()?;
+    if xs.len() != 8 {
+        return None;
+    }
+    let mut quad = [0.0; 8];
+    for (dst, src) in quad.iter_mut().zip(xs) {
+        *dst = src.as_f64()?;
+    }
+    Some(quad)
 }
 
 /// A short random id that tells one browser's snapshots from another's.
@@ -1847,98 +1830,6 @@ fn check_url(url: &str) -> Result<()> {
             "URL scheme {s:?} is not navigable"
         ))),
     }
-}
-
-fn append_control_states(line: &mut String, properties: &[Value]) {
-    // Chromium sends checked/pressed as string tristates; other states are
-    // JSON booleans. Only ever append fixed tokens, never raw AX data.
-    for (name, on, mixed) in [
-        ("checked", " [checked]", Some(" [checked=mixed]")),
-        ("selected", " [selected]", None),
-        ("disabled", " [disabled]", None),
-        ("expanded", " [expanded]", None),
-        ("pressed", " [pressed]", Some(" [pressed=mixed]")),
-    ] {
-        let Some(property) = properties.iter().find(|p| p["name"] == name) else {
-            continue;
-        };
-        let value = &property["value"]["value"];
-        if value.as_bool() == Some(true) {
-            line.push_str(on);
-        } else if let Some(mixed) = mixed
-            && property["value"]["type"] == "tristate"
-        {
-            match value.as_str() {
-                Some("true") => line.push_str(on),
-                Some("mixed") => line.push_str(mixed),
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Render AX nodes as an outline; interactive nodes get refs to their DOM node.
-fn render_tree(nodes: &[Value], start: usize) -> (String, HashMap<String, i64>) {
-    let by_id: HashMap<&str, &Value> = nodes
-        .iter()
-        .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
-        .collect();
-    let mut out = Vec::new();
-    let mut refs = HashMap::new();
-    let Some(root) = nodes.first() else {
-        return (String::new(), refs);
-    };
-    let mut stack = vec![(root, 0usize, false)];
-    while let Some((n, depth, in_text_field)) = stack.pop() {
-        if out.len() >= MAX_SNAPSHOT_LINES {
-            out.push("… (truncated)".to_string());
-            break;
-        }
-        let role = n["role"]["value"].as_str().unwrap_or("");
-        let name = n["name"]["value"].as_str().unwrap_or("").trim();
-        let ignored = n["ignored"].as_bool().unwrap_or(false);
-        let interactive = INTERACTIVE.contains(&role);
-        let properties = n["properties"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let shown = !ignored
-            && (interactive
-                || STRUCTURAL.contains(&role)
-                || (role == "StaticText" && !in_text_field && !name.is_empty()));
-        let mut child_depth = depth;
-        if shown {
-            let mut line = format!("{}- {role}", "  ".repeat(depth));
-            if !name.is_empty() {
-                let short: String = name.chars().take(160).collect();
-                line.push_str(&format!(" {:?}", short));
-            }
-            append_control_states(&mut line, properties);
-            if interactive && let Some(dom) = n["backendDOMNodeId"].as_i64() {
-                let r = format!("e{}", start + refs.len() + 1);
-                line.push_str(&format!(" [@{r}]"));
-                refs.insert(r, dom);
-            }
-            out.push(line);
-            child_depth += 1;
-        }
-        // Chromium copies input values (including masked password text) into
-        // descendant StaticText nodes. Keep field labels and refs, not that text.
-        let in_text_field = in_text_field
-            || matches!(role, "textbox" | "searchbox" | "spinbutton")
-            || (role == "combobox"
-                && properties
-                    .iter()
-                    .any(|p| p["name"] == "editable" && p["value"]["value"] == "plaintext"));
-        if let Some(children) = n["childIds"].as_array() {
-            for c in children.iter().rev() {
-                if let Some(child) = c.as_str().and_then(|id| by_id.get(id)) {
-                    stack.push((child, child_depth, in_text_field));
-                }
-            }
-        }
-    }
-    (out.join("\n"), refs)
 }
 
 #[cfg(test)]
@@ -2117,133 +2008,6 @@ mod tests {
                 assert_eq!(env[std::ffi::OsStr::new("DISPLAY")], None);
             }
         }
-    }
-
-    #[test]
-    fn outline_gives_refs_to_interactive_nodes_only() {
-        let nodes: Vec<Value> = serde_json::from_value(json!([
-            {"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "Example"}, "childIds": ["2", "3", "4", "5"]},
-            {"nodeId": "2", "role": {"value": "heading"}, "name": {"value": "Sign in"}, "childIds": []},
-            {"nodeId": "3", "role": {"value": "textbox"}, "name": {"value": "Email"}, "backendDOMNodeId": 41, "childIds": []},
-            {"nodeId": "4", "role": {"value": "button"}, "name": {"value": "Continue"}, "backendDOMNodeId": 42, "childIds": []},
-            {"nodeId": "5", "role": {"value": "button"}, "name": {"value": "Hidden"}, "ignored": true, "backendDOMNodeId": 43, "childIds": []}
-        ]))
-        .unwrap();
-        let (text, refs) = render_tree(&nodes, 0);
-        assert_eq!(
-            text,
-            "- heading \"Sign in\"\n- textbox \"Email\" [@e1]\n- button \"Continue\" [@e2]"
-        );
-        assert_eq!(refs.get("e1"), Some(&41));
-        assert_eq!(refs.get("e2"), Some(&42));
-        assert_eq!(refs.len(), 2);
-    }
-
-    #[test]
-    fn control_states_emit_only_allowlisted_literals() {
-        let props = json!([
-            {"name":"expanded", "value":{"type":"booleanOrUndefined", "value":true}},
-            {"name":"checked", "value":{"type":"tristate", "value":"mixed"}},
-            {"name":"disabled", "value":{"type":"boolean", "value":false}},
-            {"name":"selected", "value":{"type":"string", "value":"true"}},
-            {"name":"pressed", "value":{"type":"tristate", "value":"arbitrary text"}},
-            {"name":"focusable", "value":{"type":"booleanOrUndefined", "value":true}},
-            {"name":"description", "value":{"type":"string", "value":"private text"}}
-        ]);
-        let mut line = String::new();
-        append_control_states(&mut line, props.as_array().unwrap());
-        assert_eq!(line, " [checked=mixed] [expanded]");
-    }
-
-    #[test]
-    fn outline_renders_states_without_changing_refs_or_exposing_values() {
-        let ax_prop = |name: &str, kind: &str, value: Value| json!({"name":name, "value":{"type":kind, "value":value}});
-        let control = |id: i64, role: &str, name: &str, property: Value| {
-            json!({"nodeId":id.to_string(), "role":{"value":role}, "name":{"value":name},
-                   "backendDOMNodeId":40+id, "properties":[property]})
-        };
-        let mut password = control(11, "textbox", "Password", Value::Null);
-        password["value"] = json!({"type":"string", "value":"secret-value"});
-        password["childIds"] = json!(["12"]);
-        let nodes = [
-            json!({"nodeId":"1", "role":{"value":"form"}, "name":{"value":"Settings"},
-                   "childIds":["2","3","4","5","6","7","8","9","10","11","14"]}),
-            control(
-                2,
-                "checkbox",
-                "On",
-                ax_prop("checked", "tristate", json!("true")),
-            ),
-            control(
-                3,
-                "checkbox",
-                "Partial",
-                ax_prop("checked", "tristate", json!("mixed")),
-            ),
-            control(
-                4,
-                "checkbox",
-                "Off",
-                ax_prop("checked", "tristate", json!("false")),
-            ),
-            control(
-                5,
-                "radio",
-                "Radio",
-                ax_prop("checked", "boolean", json!(true)),
-            ),
-            control(
-                6,
-                "option",
-                "Choice",
-                ax_prop("selected", "booleanOrUndefined", json!(true)),
-            ),
-            control(
-                7,
-                "button",
-                "Submit",
-                ax_prop("disabled", "boolean", json!(true)),
-            ),
-            control(
-                8,
-                "combobox",
-                "Menu",
-                ax_prop("expanded", "booleanOrUndefined", json!(true)),
-            ),
-            control(
-                9,
-                "button",
-                "Toggle",
-                ax_prop("pressed", "tristate", json!("true")),
-            ),
-            control(
-                10,
-                "button",
-                "Partial toggle",
-                ax_prop("pressed", "tristate", json!("mixed")),
-            ),
-            password,
-            json!({"nodeId":"12", "role":{"value":"generic"}, "childIds":["13"]}),
-            json!({"nodeId":"13", "role":{"value":"StaticText"}, "name":{"value":"••••"}}),
-            json!({"nodeId":"14", "role":{"value":"StaticText"}, "name":{"value":"Public help"}}),
-        ];
-        let (outline, refs) = render_tree(&nodes, 2);
-        assert_eq!(
-            outline,
-            r#"- form "Settings"
-  - checkbox "On" [checked] [@e3]
-  - checkbox "Partial" [checked=mixed] [@e4]
-  - checkbox "Off" [@e5]
-  - radio "Radio" [checked] [@e6]
-  - option "Choice" [selected] [@e7]
-  - button "Submit" [disabled] [@e8]
-  - combobox "Menu" [expanded] [@e9]
-  - button "Toggle" [pressed] [@e10]
-  - button "Partial toggle" [pressed=mixed] [@e11]
-  - textbox "Password" [@e12]
-  - StaticText "Public help""#
-        );
-        assert_eq!(refs, (3..=12).map(|n| (format!("e{n}"), 39 + n)).collect());
     }
 
     #[test]

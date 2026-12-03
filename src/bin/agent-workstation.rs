@@ -658,7 +658,10 @@ enum Op {
     CloseTab {
         id: String,
     },
-    Snapshot,
+    Snapshot {
+        #[serde(default)]
+        base: Option<String>,
+    },
     Read,
     Click {
         r#ref: String,
@@ -800,9 +803,11 @@ async fn call(
         Op::NewTab { url } => json!({ "id": s.new_tab(&url).await? }),
         Op::SelectTab { id } => json!({ "ok": s.select_tab(&id).await? }),
         Op::CloseTab { id } => json!({ "ok": s.close_tab(&id).await? }),
-        Op::Snapshot => {
-            serde_json::to_value(s.snapshot().await?).map_err(|e| bad(e.to_string()))?
+        Op::Snapshot { base } => match base {
+            Some(base) => serde_json::to_value(s.snapshot_delta(&base).await?),
+            None => serde_json::to_value(s.snapshot().await?),
         }
+        .map_err(|e| bad(e.to_string()))?,
         Op::Read => json!({ "text": s.read().await? }),
         Op::Click { r#ref } => json!({ "ok": s.click(&r#ref).await? }),
         Op::Fill { r#ref, text } => json!({ "ok": s.fill(&r#ref, &text).await? }),
@@ -1375,10 +1380,12 @@ async fn run_client(args: ClientArgs, cmd: Command) -> Result<(), String> {
                 println!("{final_url}");
             }
         }
-        Command::Snapshot => {
+        Command::Snapshot { base } => {
             let id = client.resolve_session().await?;
-            let resp = client.call_op(&id, json!({ "op": "snapshot" })).await?;
-            if as_json {
+            let resp = client
+                .call_op(&id, json!({ "op": "snapshot", "base": base }))
+                .await?;
+            if as_json || base.is_some() {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?

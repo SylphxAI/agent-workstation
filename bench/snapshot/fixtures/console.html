@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Operations Console · Benchmark</title>
+<style>
+:root { color-scheme: dark; font: 15px system-ui; color: #d3deec; background: #101725; }
+* { box-sizing: border-box; } body { margin: 0; overflow: hidden; }
+header { height: 68px; display: flex; align-items: center; gap: 16px; padding: 16px 27px; background: #19253b; border-bottom: 1px solid #3c5378; }
+h1 { font-size: 23px; margin: 0 42px 0 0; color: #e6f4ff; } h2 { font-size: 18px; }
+button, input { font: inherit; color: #dbe8ff; background: #253452; border: 1px solid #526686; border-radius: 5px; padding: 5px 12px; }
+button:hover { color: white; background: #46679d; } input:focus { outline: 1px solid #63c4f3; }
+nav { padding: 14px; border-right: 1px solid #374761; background: #162035; } nav button { display: block; width: 100%; text-align: left; margin: 8px 0; }
+main { display: grid; grid-template-columns: 220px 1.7fr 1fr; height: calc(100vh - 68px); }
+section { min-width: 0; border-right: 1px solid #374761; } section h2 { padding: 0 17px; }
+#scroller, #editor { overflow: hidden; height: calc(100% - 93px); contain: strict; }
+article { display: grid; grid-template-columns: 5em 2fr 1fr 8em 6.5em 5.5em 5em; gap: 10px; align-items: center; height: 37px; padding: 0 16px; border-bottom: 1px solid #344057; }
+article:nth-child(even) { background: #192338; } #scroller a { color: #6ed3ff; text-decoration: none; } small { color: #a4bef5; }
+.tag { color: #75e6b9; } .warning { color: #ffa685; }
+code { display: block; padding: 5px 12px; height: 25px; white-space: pre; color: #f489b6; background: #151d30; }
+code span { color: #71caed; } #summary { height: 146px; display: flex; align-items: start; gap: 9px; padding: 6px; }
+iframe { width: 235px; height: 130px; border: 1px solid #92aed2; } canvas { margin: 1px; border: 1px solid #526686; }
+dialog { color: #e0efff; background: #253452; border: 1px solid #7eaed8; } #flash { color: #84ecd1; }
+#cursor { position: fixed; top: 0; left: 0; width: 15px; height: 21px; background: #f7fbff; clip-path: polygon(0 0, 100% 66%, 54% 66%, 42% 100%); pointer-events: none; z-index: 20; }
+</style>
+<header><h1>Operations Console</h1><input id="filter" aria-label="Filter jobs" placeholder="Filter by project…" spellcheck="false"><button id="refresh">Refresh status</button><button id="details">Review deployment</button><button id="append">Queue deployment</button><span id="flash" role="status">All systems operational</span></header>
+<main><nav aria-label="Workspace"></nav><section><h2>Deployments / Europe</h2><div id="scroller" aria-label="Latest deployments"></div></section><section><h2>Deploy configuration</h2><div id="summary"><div id="open"></div><div id="closed"></div><iframe id="outer" title="Release controls"></iframe><canvas id="chart" width="145" height="99" aria-label="Traffic heatmap"></canvas></div><div id="editor" aria-label="Read-only code editor"></div></section></main>
+<dialog id="modal"><h2>Review current deployment</h2><p>Rolling restart · Europe · Production</p><form method="dialog"><button>Close review</button></form></dialog><div id="cursor" aria-hidden="true"></div>
+<script>
+const Q = s => document.querySelector(s);
+const teams = ['Orchestration', 'Edge gateway', 'Release relay', 'Usage ledger', 'Notifications', 'Cluster backup', 'Workspace API', 'Canaries'];
+for (const label of ['Overview', 'Activity', 'Deployments', 'Usage', 'Incidents', 'Builds', 'Billing', 'Permissions', 'Audit log', 'Settings']) {
+  const b = document.createElement('button'); b.textContent = label; Q('nav').append(b);
+}
+function job(i) {
+  const row = document.createElement('article'); row.id = 'job-' + i;
+  row.innerHTML = '<small>#' + (6400+i) + '</small><a href="#job-'+i+'">'+teams[i%8]+' '+i+'</a><small>eu-west-'+(i%3+1)+'</small><span class="'+(i%6 ? 'tag' : 'warning')+'">'+(i%6 ? 'Healthy' : 'In progress')+'</span><button aria-pressed="false">Pin '+i+'</button><button>Run '+i+'</button><button>Logs '+i+'</button>';
+  row.querySelector('button').onclick = e => e.target.setAttribute('aria-pressed', e.target.getAttribute('aria-pressed') !== 'true');
+  return row;
+}
+for (let i=0; i<124; ++i) Q('#scroller').append(job(i));
+for (let i=0; i<135; ++i) {
+  const c = document.createElement('code'); c.innerHTML = '<span>'+String(i+1).padStart(3)+'  '+teams[i%8].toLowerCase().replaceAll(' ','_')+'</span>: { replicas: '+(i%4+1)+', strategy: "rolling", timeout_ms: '+(5000+i*13)+' }'; Q('#editor').append(c);
+}
+for (const mode of ['open', 'closed']) {
+  const root = Q('#'+mode).attachShadow({mode});
+  for (const verb of ['Approve','Retry','Hold']) {
+    const b = document.createElement('button'); b.textContent = mode+' shadow '+verb; b.onclick = () => b.setAttribute('aria-pressed', 'true'); root.append(b);
+  }
+}
+const hiddenTitle = 'Release chart: inspect saturation';
+const ctx = Q('#chart').getContext('2d');
+ctx.fillStyle = '#0b1325'; ctx.fillRect(0,0,145,99);
+for(let r=0;r<4;r++) for(let c=0;c<8;c++){ctx.fillStyle = 'hsl('+(178+r*32+c*11)+' 70% 55%)';ctx.fillRect(6+17*c,8+14*r,13,9);}
+ctx.font='11px sans-serif'; ctx.fillStyle='white'; ctx.fillText('Inspect saturation',8,78);
+Q('#chart').onclick = e => { if (e.offsetX >= 8 && e.offsetX <= 116 && e.offsetY >= 67 && e.offsetY <= 86) Q('#flash').textContent = hiddenTitle; };
+Q('#outer').src = new URL(location.href).searchParams.get('outer') || 'about:blank';
+Q('#refresh').onclick = () => Q('#flash').textContent = 'Refreshed: deployment ledger synchronized';
+Q('#details').onclick = () => Q('#modal').showModal();
+Q('#append').onclick = () => { Q('#scroller').prepend(job(555)); Q('#job-1').remove(); };
+window.runRegime = (name, seconds) => new Promise(resolve => {
+  const start = performance.now(); let count = 0, last = -1;
+  const tick = now => {
+    const elapsed = Math.max(0, now-start), step = Math.floor(elapsed / (name === 'idle' ? 100 : 87));
+    if (elapsed >= seconds*1000) { resolve(count); return; }
+    count++;
+    if (name === 'idle' && last !== step) {
+      Q('#cursor').style.transform = 'translate('+(635+step*8)+'px,'+(23+(step%3)*3)+'px)';
+      // One hover-state-sized UI change midway; rest is cursor-only/quiet.
+      if (step === 9) Q('#refresh').style.background = '#46679d';
+      if (step === 11) Q('#refresh').style.background = '';
+    }
+    if (name === 'typing' && last !== step) {
+      Q('#filter').value = 'release pipeline 2026 operations console'.slice(0,step+1);
+      if (step === 9) Q('#details').style.background = '#46679d';
+      if (step === 12) Q('#details').style.background = '';
+    }
+    if (name === 'scroll') {
+      Q('#scroller').scrollTop = Math.floor(elapsed*1.12);
+      Q('#editor').scrollTop = Math.floor(elapsed*.78);
+    }
+    if (name === 'settle' && elapsed >= 180 && !window.openedForSettle) {
+      window.openedForSettle = true; Q('#details').click();
+    }
+    last = step; requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+});
+</script>

@@ -43,11 +43,13 @@ async fn serve() -> String {
     serve_html(FORM).await
 }
 
-async fn serve_html(html: &'static str) -> String {
+async fn serve_html(html: impl Into<std::sync::Arc<str>>) -> String {
+    let html = html.into();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = listener.accept().await {
+            let html = html.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf).await;
@@ -1644,4 +1646,84 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
     assert_eq!(unexpected.load(Ordering::SeqCst), 1);
     sess.close().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn flattened_shadow_controls_remain_actionable_and_closed_roots_stay_private() {
+    if !headful() {
+        return;
+    }
+    let nested = serve_html(r#"<!doctype html><div id="host"></div><script>
+        const root = host.attachShadow({mode:'open'});
+        root.innerHTML = '<div id="nested"></div><div id="private"></div>';
+        root.querySelector('#nested').attachShadow({mode:'open'}).innerHTML =
+            '<input type="radio" aria-label="Frame radio">' +
+            '<input type="checkbox" aria-label="Frame checkbox">' +
+            '<button aria-label="Frame button">Run</button>' +
+            '<input aria-label="Frame text" value="fixture-initial">' +
+            '<span role="status">Ready</span>';
+        const inner = root.querySelector('#nested').shadowRoot;
+        inner.querySelector('button').onclick = e => {
+            if (e.isTrusted) e.target.setAttribute('aria-pressed', 'true');
+        };
+        inner.querySelector('input[type=text], input:not([type])').oninput = e => {
+            if (e.isTrusted && e.target.value === 'typed text') inner.querySelector('span').textContent = 'Typed';
+        };
+        const closed = root.querySelector('#private').attachShadow({mode:'closed'});
+        const host2 = closed.appendChild(document.createElement('div'));
+        host2.attachShadow({mode:'open'}).innerHTML = '<button>Closed internals</button>';
+    </script>"#).await;
+    let top = serve_html(format!(r#"<!doctype html><div id="host"></div>
+        <iframe id="child" width="600" height="160" src="{nested}"></iframe>
+        <script>host.attachShadow({{mode:'open'}}).innerHTML='<button aria-label="Page button">Click</button>';</script>"#)).await;
+    // Force a cross-site renderer, not merely a different port.
+    let top = top.replace("127.0.0.1", "localhost");
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let mut cfg = config(profile.path(), runtime.path());
+    cfg.browser.extra_args.push("--site-per-process".into());
+    let sess = DesktopSession::start(cfg).await.unwrap();
+    let a = sess.lease("test").unwrap();
+    a.navigate(&top).await.unwrap();
+    let snap = a.snapshot().await.unwrap();
+    let radio = ref_of(&snap, "Frame radio");
+    let checkbox = ref_of(&snap, "Frame checkbox");
+    let button = ref_of(&snap, "Frame button");
+    let text = ref_of(&snap, "Frame text");
+    let _top_button = ref_of(&snap, "Page button");
+    assert!(!snap.text.contains("Closed internals") && !snap.text.contains("fixture-initial"));
+    assert!(matches!(
+        a.resolve_top_document_ref(&radio).await,
+        Err(Error::StaleRef(_))
+    ));
+    a.click(&radio).await.unwrap();
+    a.click(&checkbox).await.unwrap();
+    a.click(&button).await.unwrap();
+    a.fill(&text, "typed text").await.unwrap();
+    let fresh = a.snapshot().await.unwrap();
+    assert!(
+        fresh.text.contains("radio \"Frame radio\" [checked]"),
+        "{}",
+        fresh.text
+    );
+    assert!(
+        fresh.text.contains("checkbox \"Frame checkbox\" [checked]"),
+        "{}",
+        fresh.text
+    );
+    assert!(
+        fresh.text.contains("button \"Frame button\" [pressed]"),
+        "{}",
+        fresh.text
+    );
+    assert!(fresh.text.contains("Typed"), "{}", fresh.text);
+    let text = ref_of(&fresh, "Frame text");
+    a.eval("document.querySelector('#child').remove()")
+        .await
+        .unwrap();
+    assert!(matches!(
+        a.fill(&text, "wrong document").await,
+        Err(Error::StaleRef(_))
+    ));
+    sess.close().await;
 }

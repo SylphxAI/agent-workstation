@@ -1,0 +1,570 @@
+{
+  "discovery_accuracy": {
+    "candidate": 1,
+    "shipping": 0.3333333333333333
+  },
+  "discovery_lift_pp": 66.66666666666667,
+  "drift_turns": 0,
+  "gates": {
+    "aggregate_tokens_pass": true,
+    "canvas_trigger_pass": true,
+    "discovery_pass": true,
+    "every_stateful_turn_tokens_pass": true,
+    "latency_pass": true,
+    "no_drift_pass": true
+  },
+  "latency_ms": {
+    "baseline": {
+      "p50": 105.52557399999999,
+      "p95": 133.86858099999998
+    },
+    "candidate": {
+      "p50": 96.58108949999999,
+      "p95": 119.144559
+    }
+  },
+  "minimum_turn_reduction": 0.5771812080536913,
+  "token_reduction": 0.9978380166460904,
+  "turns": [
+    {
+      "action": "initial",
+      "baseline": {
+        "bytes": 60828,
+        "ms": 93.11098,
+        "tokens": 21138
+      },
+      "candidate": {
+        "bytes": 44496,
+        "ms": 119.144559,
+        "tokens": 15901
+      },
+      "depends_on_prior": false,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 1
+    },
+    {
+      "action": "refresh",
+      "baseline": {
+        "bytes": 60846,
+        "ms": 91.283913,
+        "tokens": 21141
+      },
+      "candidate": {
+        "bytes": 86,
+        "ms": 98.811813,
+        "tokens": 29
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 2
+    },
+    {
+      "action": "filter",
+      "baseline": {
+        "bytes": 60823,
+        "ms": 104.34926999999999,
+        "tokens": 21139
+      },
+      "candidate": {
+        "bytes": 63,
+        "ms": 104.22923,
+        "tokens": 27
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 3
+    },
+    {
+      "action": "open-shadow",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 122.23081099999999,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 82,
+        "ms": 88.087205,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 4
+    },
+    {
+      "action": "refusal",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 98.50556300000001,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 13,
+        "ms": 87.195935,
+        "tokens": 9
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 5
+    },
+    {
+      "action": "outer-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 100.25379099999999,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 85,
+        "ms": 102.457495,
+        "tokens": 33
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 6
+    },
+    {
+      "action": "inner-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 111.68956800000001,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 89,
+        "ms": 91.549502,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 7
+    },
+    {
+      "action": "open-modal",
+      "baseline": {
+        "bytes": 445,
+        "ms": 3.455957,
+        "tokens": 149
+      },
+      "candidate": {
+        "bytes": 199,
+        "ms": 26.934253,
+        "tokens": 63
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "push",
+      "run": 1,
+      "step": 8
+    },
+    {
+      "action": "close-modal+canvas",
+      "baseline": {
+        "bytes": 60848,
+        "ms": 123.0419,
+        "tokens": 21143
+      },
+      "candidate": {
+        "bytes": 88,
+        "ms": 114.99609099999999,
+        "tokens": 32
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "pop",
+      "run": 1,
+      "step": 9
+    },
+    {
+      "action": "insert-delete",
+      "baseline": {
+        "bytes": 60865,
+        "ms": 134.555954,
+        "tokens": 21143
+      },
+      "candidate": {
+        "bytes": 258,
+        "ms": 113.162393,
+        "tokens": 105
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 1,
+      "step": 10
+    },
+    {
+      "action": "initial",
+      "baseline": {
+        "bytes": 60828,
+        "ms": 100.47440300000001,
+        "tokens": 21140
+      },
+      "candidate": {
+        "bytes": 44496,
+        "ms": 114.33738,
+        "tokens": 15902
+      },
+      "depends_on_prior": false,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 1
+    },
+    {
+      "action": "refresh",
+      "baseline": {
+        "bytes": 60846,
+        "ms": 112.25225499999999,
+        "tokens": 21143
+      },
+      "candidate": {
+        "bytes": 86,
+        "ms": 110.71986,
+        "tokens": 29
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 2
+    },
+    {
+      "action": "filter",
+      "baseline": {
+        "bytes": 60823,
+        "ms": 92.522205,
+        "tokens": 21141
+      },
+      "candidate": {
+        "bytes": 63,
+        "ms": 89.94659200000001,
+        "tokens": 27
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 3
+    },
+    {
+      "action": "open-shadow",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 114.15094,
+        "tokens": 21144
+      },
+      "candidate": {
+        "bytes": 82,
+        "ms": 98.563629,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 4
+    },
+    {
+      "action": "refusal",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 111.642739,
+        "tokens": 21144
+      },
+      "candidate": {
+        "bytes": 13,
+        "ms": 108.494093,
+        "tokens": 9
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 5
+    },
+    {
+      "action": "outer-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 118.282423,
+        "tokens": 21144
+      },
+      "candidate": {
+        "bytes": 85,
+        "ms": 88.74000799999999,
+        "tokens": 33
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 6
+    },
+    {
+      "action": "inner-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 95.505752,
+        "tokens": 21144
+      },
+      "candidate": {
+        "bytes": 89,
+        "ms": 88.96559699999999,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 7
+    },
+    {
+      "action": "open-modal",
+      "baseline": {
+        "bytes": 445,
+        "ms": 3.726434,
+        "tokens": 151
+      },
+      "candidate": {
+        "bytes": 199,
+        "ms": 23.003452,
+        "tokens": 63
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "push",
+      "run": 2,
+      "step": 8
+    },
+    {
+      "action": "close-modal+canvas",
+      "baseline": {
+        "bytes": 60848,
+        "ms": 104.57526899999999,
+        "tokens": 21145
+      },
+      "candidate": {
+        "bytes": 88,
+        "ms": 97.87225099999999,
+        "tokens": 32
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "pop",
+      "run": 2,
+      "step": 9
+    },
+    {
+      "action": "insert-delete",
+      "baseline": {
+        "bytes": 60865,
+        "ms": 106.691743,
+        "tokens": 21145
+      },
+      "candidate": {
+        "bytes": 258,
+        "ms": 83.146867,
+        "tokens": 105
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 2,
+      "step": 10
+    },
+    {
+      "action": "initial",
+      "baseline": {
+        "bytes": 60828,
+        "ms": 133.86858099999998,
+        "tokens": 21138
+      },
+      "candidate": {
+        "bytes": 44496,
+        "ms": 134.367081,
+        "tokens": 15900
+      },
+      "depends_on_prior": false,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 1
+    },
+    {
+      "action": "refresh",
+      "baseline": {
+        "bytes": 60846,
+        "ms": 106.47587899999999,
+        "tokens": 21141
+      },
+      "candidate": {
+        "bytes": 86,
+        "ms": 95.28992799999999,
+        "tokens": 29
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 2
+    },
+    {
+      "action": "filter",
+      "baseline": {
+        "bytes": 60823,
+        "ms": 100.992282,
+        "tokens": 21139
+      },
+      "candidate": {
+        "bytes": 63,
+        "ms": 103.784871,
+        "tokens": 27
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 3
+    },
+    {
+      "action": "open-shadow",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 98.45042,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 82,
+        "ms": 82.41932100000001,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 4
+    },
+    {
+      "action": "refusal",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 97.934343,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 13,
+        "ms": 74.442306,
+        "tokens": 9
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 5
+    },
+    {
+      "action": "outer-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 117.756952,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 85,
+        "ms": 94.513129,
+        "tokens": 33
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 6
+    },
+    {
+      "action": "inner-frame",
+      "baseline": {
+        "bytes": 60833,
+        "ms": 110.989345,
+        "tokens": 21142
+      },
+      "candidate": {
+        "bytes": 89,
+        "ms": 82.98346,
+        "tokens": 34
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 7
+    },
+    {
+      "action": "open-modal",
+      "baseline": {
+        "bytes": 445,
+        "ms": 3.910681,
+        "tokens": 149
+      },
+      "candidate": {
+        "bytes": 199,
+        "ms": 28.859769,
+        "tokens": 63
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "push",
+      "run": 3,
+      "step": 8
+    },
+    {
+      "action": "close-modal+canvas",
+      "baseline": {
+        "bytes": 60848,
+        "ms": 121.906523,
+        "tokens": 21143
+      },
+      "candidate": {
+        "bytes": 88,
+        "ms": 117.412785,
+        "tokens": 32
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": "pop",
+      "run": 3,
+      "step": 9
+    },
+    {
+      "action": "insert-delete",
+      "baseline": {
+        "bytes": 60865,
+        "ms": 117.044852,
+        "tokens": 21143
+      },
+      "candidate": {
+        "bytes": 258,
+        "ms": 111.62571200000001,
+        "tokens": 105
+      },
+      "depends_on_prior": true,
+      "drift": false,
+      "overlay": null,
+      "run": 3,
+      "step": 10
+    }
+  ]
+}
