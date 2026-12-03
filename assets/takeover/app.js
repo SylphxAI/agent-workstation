@@ -257,7 +257,7 @@ function watchEvents() {
     if (state && Object.hasOwn(state, 'since') && state.since !== since) return;
     keyboard.update(state);
   });
-  source.addEventListener('error', () => { if (source === events) keyboard.reset(); });
+  source.addEventListener('error', () => { if (source === events && source.readyState === EventSource.CLOSED) keyboard.reset(); });
 }
 watchEvents();
 

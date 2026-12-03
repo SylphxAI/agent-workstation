@@ -883,20 +883,6 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
         )
         .await
         .unwrap();
-    viewer
-        .call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": r#"
-        window.EventSource = class extends EventSource {
-            constructor(url) {
-                super(url);
-                super.addEventListener('input', event => { window.context = JSON.parse(event.data); });
-            }
-        };
-    "#}),
-        )
-        .await
-        .unwrap();
     let url = remote.takeover_url().unwrap();
     viewer
         .call("Page.navigate", json!({"url":url.as_str()}))
@@ -909,6 +895,8 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
         const ime = document.querySelector('#ime');
         for (const event of ['focus', 'blur']) ime.addEventListener(event, () => imeEdges.push(event));
         addEventListener('touchend', e => taps.push([e.isTrusted, e.defaultPrevented, document.activeElement === ime]));
+        const source = new EventSource('events');
+        source.addEventListener('input', e => { window.context = JSON.parse(e.data); });
         document.querySelector('#take').click();
     })()"#).await;
     wait_for(&mut viewer, "window.context?.rects.some(r => r[0] === 350 && r[1] === 275) && document.querySelector('#signal').dataset.state === 'control' && document.querySelector('#frame canvas').width === 800").await;
