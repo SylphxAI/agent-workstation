@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Release controls</title>
+<style>body{margin:2px;background:#1a2539;color:white;font:12px system-ui;} iframe{width:205px;height:53px;border:1px solid #8a9cdb;} button{font:inherit}</style>
+<div id="controls"></div><script>
+const q = new URL(location.href).searchParams;
+const label = q.has('next') ? 'outer' : 'inner';
+for (const action of ['Deploy','Rollback','Status']) {
+ const b = document.createElement('button'); b.textContent = label+' release '+action;
+ b.onclick = () => b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') !== 'true');
+ document.querySelector('#controls').append(b);
+}
+if (q.has('next')) {
+ const f = document.createElement('iframe'); f.id='inner'; f.title='Approval controls'; f.src=q.get('next'); document.body.append(f);
+}
+</script>

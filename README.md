@@ -38,7 +38,8 @@ over the whole desktop.
   principal its `Agent` view, through which every operation goes. Another
   principal gets `Error::Leased`, naming the holder, until the holder releases
   the lease or the session closes.
-- **Takeover**: wayvnc behind a token-protected WebSocket and a noVNC page.
+- **Takeover**: a token-protected browser stream. Wayland damage drives
+  lossless updates; receiver acknowledgments bound buffering.
   While a person holds control every agent call returns
   `Error::HumanInControl`; the agent resumes when they hand back (or after
   the idle timeout expires). The page runs on its own listener, can be mounted
@@ -207,7 +208,7 @@ and work offline:
 agent-workstation skills            # compact topic index + exact binary version
 agent-workstation skills core       # browser workflow & secret hygiene
 agent-workstation skills desktop    # Wayland desktop window & input controls
-agent-workstation skills takeover   # human noVNC handoff & atomic close
+agent-workstation skills takeover   # human desktop handoff & atomic close
 ```
 
 `POST /sessions`, `POST /sessions/{id}/call` with
@@ -331,8 +332,8 @@ filesystem, or VM snapshot latency guarantee.
 
 The crate compiles on Linux, macOS, and Windows:
 
-- **Headless Wayland browser sessions (`DesktopSession`)**: Linux-only (`sway`,
-  `wayvnc`, and a Chromium-family browser). On macOS and Windows,
+- **Headless Wayland browser sessions (`DesktopSession`)**: Linux-only (`sway`
+  and a Chromium-family browser). On macOS and Windows,
   `DesktopSession::start` returns `Error::Unsupported` before touching the
   profile or runtime directory.
 - **Native host desktop automation (`platform::PlatformAdapter`)**: Pure-Rust
@@ -344,11 +345,11 @@ The crate compiles on Linux, macOS, and Windows:
   - **macOS**: Accessibility (`AXUIElement`) + CoreFoundation + CoreGraphics FFI.
   - **Windows**: UI Automation (`IUIAutomation` COM) + Win32 input.
 
-For headless Linux sessions, install `sway`, `wayvnc`, and a Chromium-family
+For headless Linux sessions, install `sway` and a Chromium-family
 browser with Wayland support:
 
 ```sh
-sudo apt-get install sway wayvnc chromium dbus at-spi2-core
+sudo apt-get install sway chromium dbus at-spi2-core
 ```
 
 ## Profiles
@@ -380,4 +381,4 @@ publication as separate deliberate operations.
 
 ## License
 
-MIT. The takeover page bundles noVNC (MPL-2.0); see `assets/takeover/novnc/`.
+MIT.

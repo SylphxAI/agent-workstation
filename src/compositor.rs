@@ -2,7 +2,7 @@
 //!
 //! sway runs with the headless wlroots backend and the software renderer, in
 //! a private runtime directory (mode 0700) that holds the Wayland socket, the
-//! compositor's IPC socket and the VNC socket. No X server, no Xwayland, no
+//! compositor's IPC socket. No X server, no Xwayland, no
 //! TCP listener. One output at the session's resolution; the browser window
 //! tiles to fill it without borders, so its native chrome is the top of the
 //! desktop.

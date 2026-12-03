@@ -231,7 +231,7 @@ pub enum Command {
         action: DesktopCommand,
     },
 
-    /// Inspect, start, or end human noVNC takeover for the session.
+    /// Inspect, start, or end human desktop takeover for the session.
     Takeover {
         /// Takeover action (defaults to `status` when omitted).
         #[command(subcommand)]
@@ -367,9 +367,9 @@ pub enum DesktopCommand {
 /// Subcommands under `agent-workstation takeover`.
 #[derive(Subcommand, Debug)]
 pub enum TakeoverCommand {
-    /// Show current control holder, idle timer and noVNC URL.
+    /// Show current control holder, idle timer and takeover URL.
     Status,
-    /// Hand control to a person and print the authenticated noVNC takeover URL.
+    /// Hand control to a person and print the authenticated desktop takeover URL.
     Start {
         /// Optional audit label naming the human operator.
         #[arg(long)]

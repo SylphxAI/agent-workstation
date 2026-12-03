@@ -8,7 +8,7 @@
 //!   until the holder releases it or the session closes.
 //! - **Whether a person drives it.** While a person holds control,
 //!   [`ControlGate::check_agent`] returns [`Error::HumanInControl`] for every
-//!   agent action and observation, and only the person's VNC input reaches
+//!   agent action and observation, and only the person's input reaches
 //!   the display. Handing back (explicitly, or after [`IDLE_TIMEOUT`] without
 //!   input) resumes the lease holder.
 //!

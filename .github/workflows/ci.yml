@@ -1,7 +1,7 @@
 name: ci
 
 # Format, clippy, docs, unit tests and a headful integration test on a
-# headless Wayland desktop (sway + wayvnc + Chrome).
+# headless Wayland desktop (sway + Chrome).
 #
 # Use standard hosted runners only for affirmatively public repositories.
 # Non-public fork pull-request workflows must remain disabled in repository policy.
@@ -61,7 +61,9 @@ jobs:
         run: python3 -m unittest discover -s .github/tests -v
       - name: Takeover JavaScript
         run: |
-          node --input-type=module --check < assets/takeover/app.js
+          for module in app stream raster; do
+            node --input-type=module --check < "assets/takeover/$module.js"
+          done
           node --test tests/takeover-input.mjs
       - name: Format
         run: cargo fmt --all -- --check
@@ -85,7 +87,7 @@ jobs:
       - name: Desktop packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends sway wayvnc fonts-dejavu-core dbus at-spi2-core python3-gi gir1.2-gtk-3.0
+          sudo apt-get install -yq --no-install-recommends sway fonts-dejavu-core dbus at-spi2-core python3-gi gir1.2-gtk-3.0
           if [ ! -x /usr/bin/google-chrome ]; then
             chrome_deb="$RUNNER_TEMP/google-chrome-stable.deb"
             curl --fail --silent --show-error --location --retry 3 \
@@ -105,7 +107,7 @@ jobs:
           AGENT_WORKSTATION_WEBAUTHN_BROWSER: /usr/bin/google-chrome
           AGENT_WORKSTATION_WEBAUTHN_NO_SANDBOX: '1'
         run: cargo test --all-features --locked --test webauthn -- --nocapture
-      - name: Headful integration (headless Wayland + Chrome + wayvnc)
+      - name: Headful integration (headless Wayland + Chrome)
         env:
           AGENT_WORKSTATION_HEADFUL: '1'
           AGENT_WORKSTATION_BROWSER: /usr/bin/google-chrome
