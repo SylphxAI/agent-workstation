@@ -79,6 +79,7 @@ struct State {
     buffer_done: bool,
     flags_y_invert: bool,
     outcome: Option<bool>,
+    damage: Vec<crate::waystream::Damage>,
     /// The clipboard selection offered to this client.
     selection: Option<ZwlrDataControlOfferV1>,
     selection_changed: bool,
@@ -140,6 +141,17 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
             } => {
                 s.flags_y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
             }
+            E::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => s.damage.push(crate::waystream::Damage {
+                x: x as usize,
+                y: y as usize,
+                width: width as usize,
+                height: height as usize,
+            }),
             E::Ready { .. } => s.outcome = Some(true),
             E::Failed => s.outcome = Some(false),
             _ => {}
@@ -234,6 +246,27 @@ delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 delegate_noop!(State: ZwpVirtualKeyboardV1);
 delegate_noop!(State: ZwlrDataControlManagerV1);
 
+fn readiness(c: &Connection) -> Result<tokio::net::UnixStream> {
+    let fd = UnixStream::from(c.as_fd().try_clone_to_owned()?);
+    fd.set_nonblocking(true)?;
+    Ok(tokio::net::UnixStream::from_std(fd)?)
+}
+
+async fn read_wayland(queue: &EventQueue<State>, fd: &tokio::net::UnixStream) -> Result<()> {
+    fd.readable().await?;
+    if let Some(read) = queue.prepare_read() {
+        match fd.try_io(Interest::READABLE, || match read.read() {
+            Err(wayland_client::backend::WaylandError::Io(e)) => Err(e),
+            Err(e) => Err(std::io::Error::other(e)),
+            Ok(n) => Ok(n),
+        }) {
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 struct Client {
     conn: Connection,
     queue: EventQueue<State>,
@@ -274,6 +307,165 @@ impl Client {
             .roundtrip(&mut self.state)
             .map_err(|e| Error::Protocol(format!("wayland: {e}")))?;
         Ok(())
+    }
+}
+
+/// A pending capture on its own Wayland connection. Dropping it releases
+/// the pending damage request, including when nothing is ever painted again.
+pub(crate) struct DamageCapture {
+    c: Client,
+    fd: tokio::net::UnixStream,
+    shm: wl_shm::WlShm,
+    output: wl_output::WlOutput,
+    manager: ZwlrScreencopyManagerV1,
+    storage: Option<CaptureStorage>,
+}
+
+struct CaptureStorage {
+    layout: (wl_shm::Format, u32, u32, u32),
+    buffer: wl_buffer::WlBuffer,
+    file: std::fs::File,
+}
+
+impl DamageCapture {
+    pub(crate) async fn open(socket: std::path::PathBuf) -> Result<Self> {
+        let (c, shm, output, manager) = tokio::task::spawn_blocking(move || {
+            let c = Client::connect(&socket)?;
+            let shm = c.bind(1..=1)?;
+            let output = c.bind(1..=4)?;
+            let manager = c.bind(3..=3)?;
+            Ok::<_, Error>((c, shm, output, manager))
+        })
+        .await
+        .map_err(|e| Error::Process(format!("capture connection: {e}")))??;
+        let fd = readiness(&c.conn)?;
+        Ok(Self {
+            c,
+            fd,
+            shm,
+            output,
+            manager,
+            storage: None,
+        })
+    }
+
+    async fn wait_until(&mut self, ready: impl Fn(&State) -> bool) -> Result<()> {
+        loop {
+            self.c
+                .queue
+                .dispatch_pending(&mut self.c.state)
+                .map_err(|e| Error::Protocol(format!("screencopy dispatch: {e}")))?;
+            if self.c.state.outcome == Some(false) {
+                return Err(Error::Protocol("screencopy failed".into()));
+            }
+            if ready(&self.c.state) {
+                return Ok(());
+            }
+            read_wayland(&self.c.queue, &self.fd).await?;
+        }
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+        pixels: &mut Vec<u8>,
+    ) -> Result<(usize, usize, Vec<crate::waystream::Damage>)> {
+        let q = self.c.queue.handle();
+        // Cursor is rendered by the viewer, not baked into captured pixels.
+        let frame = self.manager.capture_output(0, &self.output, &q, ());
+        self.c.state = State::default();
+        self.c
+            .conn
+            .flush()
+            .map_err(|e| Error::Protocol(format!("screencopy flush: {e}")))?;
+        tokio::time::timeout(FRAME_TIMEOUT, self.wait_until(|s| s.buffer_done))
+            .await
+            .map_err(|_| Error::Timeout("screencopy offer".into()))??;
+        let layout @ (format, width, height, stride) = self
+            .c
+            .state
+            .buffer
+            .ok_or_else(|| Error::Protocol("screencopy offered no SHM layout".into()))?;
+        // The shipping wlroots headless output is packed BGRX. Treat channel
+        // order consistently throughout the wire (the viewer swaps B and R).
+        if !cfg!(target_endian = "little")
+            || !matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888)
+            || !(1..=8192).contains(&width)
+            || !(1..=8192).contains(&height)
+            || stride != width * 4
+        {
+            return Err(Error::Unsupported(format!(
+                "screencopy SHM layout {layout:?}"
+            )));
+        }
+        let size = (stride * height) as usize;
+        let new_buffer = self.storage.as_ref().is_none_or(|old| old.layout != layout);
+        if new_buffer {
+            let fd = rustix::fs::memfd_create("waystream", rustix::fs::MemfdFlags::CLOEXEC)
+                .map_err(|e| Error::Io(e.into()))?;
+            rustix::fs::ftruncate(&fd, size as u64).map_err(|e| Error::Io(e.into()))?;
+            let pool = self.shm.create_pool(fd.as_fd(), size as i32, &q, ());
+            let buffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                format,
+                &q,
+                (),
+            );
+            pool.destroy();
+            if let Some(old) = self.storage.replace(CaptureStorage {
+                layout,
+                buffer,
+                file: fd.into(),
+            }) {
+                old.buffer.destroy();
+            }
+        }
+        let storage = self.storage.as_ref().expect("allocated capture");
+        if new_buffer {
+            frame.copy(&storage.buffer);
+        } else {
+            frame.copy_with_damage(&storage.buffer);
+        }
+        self.c
+            .conn
+            .flush()
+            .map_err(|e| Error::Protocol(format!("screencopy flush: {e}")))?;
+        if new_buffer {
+            tokio::time::timeout(FRAME_TIMEOUT, self.wait_until(|s| s.outcome.is_some()))
+                .await
+                .map_err(|_| Error::Timeout("initial screencopy".into()))??;
+        } else {
+            self.wait_until(|s| s.outcome.is_some()).await?;
+        }
+        frame.destroy();
+        let mut damage = std::mem::take(&mut self.c.state.damage);
+        if new_buffer {
+            damage.push(crate::waystream::Damage {
+                x: 0,
+                y: 0,
+                width: width as usize,
+                height: height as usize,
+            });
+        }
+        pixels.resize(size, 0);
+        self.storage
+            .as_ref()
+            .expect("allocated capture")
+            .file
+            .read_exact_at(pixels, 0)?;
+        if self.c.state.flags_y_invert {
+            let row = stride as usize;
+            let mut rows = pixels.chunks_exact_mut(row);
+            while let (Some(a), Some(b)) = (rows.next(), rows.next_back()) {
+                a.swap_with_slice(b);
+            }
+            for rect in &mut damage {
+                rect.y = (height as usize).saturating_sub(rect.y.saturating_add(rect.height));
+            }
+        }
+        Ok((width as usize, height as usize, damage))
     }
 }
 
@@ -502,10 +694,8 @@ impl ClipboardChanges {
         .await
         .map_err(|e| Error::Process(format!("clipboard observer: {e}")))??;
         // Own a duplicate for readiness; Wayland still owns and reads its socket.
-        let readiness = UnixStream::from(c.conn.as_fd().try_clone_to_owned()?);
-        readiness.set_nonblocking(true)?;
         Ok(Self {
-            readiness: tokio::net::UnixStream::from_std(readiness)?,
+            readiness: readiness(&c.conn)?,
             conn: c.conn,
             queue: c.queue,
             state: c.state,
@@ -522,20 +712,7 @@ impl ClipboardChanges {
             if std::mem::take(&mut self.state.selection_changed) {
                 break;
             }
-            self.readiness.readable().await?;
-            let Some(read) = self.queue.prepare_read() else {
-                continue;
-            };
-            match self
-                .readiness
-                .try_io(Interest::READABLE, || match read.read() {
-                    Err(wayland_client::backend::WaylandError::Io(e)) => Err(e),
-                    Err(e) => Err(std::io::Error::other(e)),
-                    Ok(n) => Ok(n),
-                }) {
-                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
-                _ => {}
-            }
+            read_wayland(&self.queue, &self.readiness).await?;
         }
         let Some(offer) = self.state.selection.as_ref() else {
             return Ok(None);
@@ -837,6 +1014,139 @@ impl InputDevice {
             self.release(&keysym)?;
         }
         Ok(())
+    }
+}
+
+/// A virtual seat device owned by one viewer connection. Reset it on any
+/// control-cycle change, even if the viewer never sends matching releases.
+pub(crate) struct ViewerInput {
+    device: InputDevice,
+    buttons: u16,
+}
+
+impl ViewerInput {
+    pub(crate) fn open(socket: &Path) -> Result<Self> {
+        Ok(Self {
+            device: InputDevice::open(socket, (1, 1))?,
+            buttons: 0,
+        })
+    }
+
+    pub(crate) fn pointer(&mut self, x: u32, y: u32, mask: u16, size: (u32, u32)) -> Result<()> {
+        use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
+        let d = &mut self.device;
+        let now = d.now();
+        d.pointer.motion_absolute(now, x, y, size.0, size.1);
+        for (bit, button) in [
+            (1, Button::Left),
+            (2, Button::Middle),
+            (4, Button::Right),
+            (128, Button::Back),
+            (256, Button::Forward),
+        ] {
+            if (self.buttons ^ mask) & bit != 0 {
+                let state = if mask & bit != 0 {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                };
+                d.pointer.button(now, button.code(), state);
+            }
+        }
+        self.buttons = mask & 0x187;
+        if mask & 0x78 != 0 {
+            d.pointer.axis_source(AxisSource::Wheel);
+            let n = |positive, negative| {
+                i32::from(mask & positive != 0) - i32::from(mask & negative != 0)
+            };
+            for (axis, count) in [
+                (Axis::VerticalScroll, n(16u16, 8u16)),
+                (Axis::HorizontalScroll, n(64u16, 32u16)),
+            ] {
+                if count != 0 {
+                    d.pointer
+                        .axis_discrete(now, axis, f64::from(count * 15), count);
+                }
+            }
+        }
+        d.pointer.frame();
+        d.flush()
+    }
+
+    pub(crate) fn key(&mut self, name: &str, down: bool) -> Result<()> {
+        let mut chars = name.chars();
+        let (keysym, bit) = match (chars.next(), chars.next()) {
+            (Some(' '), None) => ("space".into(), 0),
+            (Some(ch), None) => (
+                if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+                    name.into()
+                } else {
+                    char_keysym(ch)
+                },
+                0,
+            ),
+            _ => parse_chord(name.strip_prefix("Arrow").unwrap_or(name))?
+                .pop()
+                .ok_or_else(|| Error::InvalidInput("empty key".into()))?,
+        };
+        let d = &mut self.device;
+        let now = d.now();
+        let held = d.held.iter().position(|(_, k, _)| k == &keysym);
+        match (down, held) {
+            (true, Some(_)) | (false, None) => return Ok(()),
+            (false, Some(index)) => {
+                let (code, _, _) = d.held.remove(index);
+                d.keyboard.key(now, code, 0);
+            }
+            (true, None) => {
+                let code = d.code_for(&keysym)?;
+                d.held.push((code, keysym, bit));
+                let map: Vec<_> = d.held.iter().map(|(c, k, _)| (*c, k.clone())).collect();
+                upload_keymap(&d.keyboard, &map)?;
+                // Modifier state must already be active for the key press.
+                d.mods |= bit;
+                d.keyboard.modifiers(d.mods, 0, 0, 0);
+                d.keyboard.key(now, code, 1);
+            }
+        }
+        d.mods = d.held.iter().fold(0, |all, (_, _, bit)| all | bit);
+        d.keyboard.modifiers(d.mods, 0, 0, 0);
+        d.flush()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        use wayland_client::protocol::wl_pointer::ButtonState;
+        let d = &mut self.device;
+        let now = d.now();
+        if self.buttons != 0 {
+            for (bit, button) in [
+                (1, Button::Left),
+                (2, Button::Middle),
+                (4, Button::Right),
+                (128, Button::Back),
+                (256, Button::Forward),
+            ] {
+                if self.buttons & bit != 0 {
+                    d.pointer.button(now, button.code(), ButtonState::Released);
+                }
+            }
+            self.buttons = 0;
+            d.pointer.frame();
+        }
+        if !d.held.is_empty() {
+            for (code, _, _) in d.held.drain(..).rev() {
+                d.keyboard.key(now, code, 0);
+            }
+            d.mods = 0;
+            d.keyboard.modifiers(0, 0, 0, 0);
+        }
+        let _ = d.flush();
+    }
+}
+
+impl Drop for ViewerInput {
+    fn drop(&mut self) {
+        self.reset();
     }
 }
 

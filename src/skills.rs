@@ -17,7 +17,7 @@ pub enum SkillTopic {
     Core,
     /// Native desktop window tree, focus, coordinates/ref clicks, typing, keys and scroll.
     Desktop,
-    /// Human-in-the-loop noVNC takeover status, start, hand-back and atomic close.
+    /// Human-in-the-loop desktop takeover status, start, hand-back and atomic close.
     Takeover,
 }
 
@@ -41,7 +41,7 @@ impl SkillTopic {
                 "Desktop workflow: desktop snapshot, windows, focus, click, type, key, scroll, screenshot"
             }
             SkillTopic::Takeover => {
-                "Human handoff: takeover status/start/end, noVNC URL, human-in-control and atomic close"
+                "Human handoff: takeover status/start/end, takeover URL, human-in-control and atomic close"
             }
         }
     }
@@ -140,10 +140,10 @@ pub fn render_topic(topic: SkillTopic) -> String {
         SkillTopic::Takeover => format!(
             "# agent-workstation takeover (v{VERSION})\n\n\
              ## Commands\n\
-             - Inspect holder (`agent` or `human`), idle timer and noVNC URL:\n\
+             - Inspect holder (`agent` or `human`), idle timer and takeover URL:\n\
                `agent-workstation takeover`\n\
                `agent-workstation takeover status`\n\
-             - Hand control to a person and obtain the authenticated noVNC URL:\n\
+             - Hand control to a person and obtain the authenticated takeover URL:\n\
                `agent-workstation takeover start --label operator`\n\
              - End human control and return the session to the agent:\n\
                `agent-workstation takeover end --note \"sign-in complete\"`\n\
@@ -153,7 +153,7 @@ pub fn render_topic(topic: SkillTopic) -> String {
              ## Rules\n\
              - While a person holds control, agent operations return `human-in-control` (HTTP 409) until they hand back or the idle timer expires.\n\
              - Prefer `agent-workstation close` (atomic agent-only close) over `close --force` so an active human session is never cut off.\n\
-             - Treat the noVNC URL as a bearer credential; share it only with the intended operator.\n"
+             - Treat the takeover URL as a bearer credential; share it only with the intended operator.\n"
         ),
     }
 }

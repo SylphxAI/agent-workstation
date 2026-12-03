@@ -70,8 +70,7 @@ pub enum Error {
     /// The configured engine or backend does not offer this capability.
     #[error("unsupported: {0}")]
     Unsupported(String),
-    /// A helper process (display server, window manager, browser, VNC
-    /// server) failed to start or exited.
+    /// A helper process (display server, window manager, browser) failed to start or exited.
     #[error("process: {0}")]
     Process(String),
     /// A profile directory or `fingerprint.json` could not be read or written.

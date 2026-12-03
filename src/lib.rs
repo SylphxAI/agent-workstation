@@ -15,8 +15,7 @@
 //!
 //! One agent principal at a time holds a session ([`DesktopSession::lease`]
 //! returns its [`Agent`] view); any other gets [`Error::Leased`]. A person
-//! takes over through a full-desktop VNC stream behind a WebSocket and a
-//! noVNC page. While they hold control every agent call returns
+//! takes over through an authenticated full-desktop stream in the browser. While they hold control every agent call returns
 //! [`Error::HumanInControl`]; the agent resumes when they hand back.
 //!
 //! Configuration, secrets, profile directories and the proxy URL belong to
@@ -43,9 +42,10 @@ mod session_bus;
 pub mod skills;
 pub mod takeover;
 #[cfg(target_os = "linux")]
-pub mod vnc;
-#[cfg(target_os = "linux")]
 pub mod wayland;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod waystream;
 pub mod webauthn;
 
 pub use browser::{

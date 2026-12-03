@@ -1136,14 +1136,11 @@ async fn detaching_viewer_preserves_live_browser_and_revokes_old_credentials() {
     let old_router = session.takeover_router().unwrap();
     let rfb = format!("ws://{old_addr}/ws?{}", old.query().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(rfb).await.unwrap();
-    assert!(
-        ws.next()
-            .await
-            .unwrap()
-            .unwrap()
-            .into_data()
-            .starts_with(b"RFB ")
-    );
+    let frame = ws.next().await.unwrap().unwrap();
+    let tokio_tungstenite::tungstenite::Message::Binary(frame) = frame else {
+        panic!("expected a desktop keyframe");
+    };
+    assert_eq!(&frame[..4], &[0; 4]); // first frame sequence
     session.gate().take(None);
     assert!(matches!(
         agent.eval("window.testState").await,
@@ -1154,7 +1151,6 @@ async fn detaching_viewer_preserves_live_browser_and_revokes_old_credentials() {
     assert!(!session.detach_takeover(None).await);
     assert!(session.takeover_status().browser_running);
     assert!(session.takeover_url().is_none());
-    assert!(!runtime.join("vnc.sock").exists());
     assert!(tokio::net::TcpStream::connect(old_addr).await.is_err());
     let terminal = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
@@ -1199,7 +1195,6 @@ async fn detaching_viewer_preserves_live_browser_and_revokes_old_credentials() {
     session.close().await;
     assert!(!session.takeover_status().browser_running);
     assert!(session.takeover_url().is_none());
-    assert!(!runtime.join("vnc.sock").exists());
     assert!(tokio::net::TcpStream::connect(new_addr).await.is_err());
     assert!(matches!(
         session.start_takeover(Default::default()).await,

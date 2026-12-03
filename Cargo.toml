@@ -4,10 +4,10 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "One headless Wayland desktop per agent session: a single headful browser, web and desktop operations on one state, and a full-desktop noVNC takeover"
+description = "One headless Wayland desktop per agent session: a single headful browser, web and desktop operations on one state, and browser-based human takeover"
 repository = "https://github.com/SylphxAI/agent-workstation"
 readme = "README.md"
-keywords = ["agent", "browser", "wayland", "automation", "vnc"]
+keywords = ["agent", "browser", "wayland", "automation", "remote-desktop"]
 categories = ["web-programming", "api-bindings", "development-tools::testing"]
 include = ["/build.rs", "/src/**", "/assets/**", "/tests/**", "/LICENSE", "/README.md", "/CHANGELOG.md"]
 
@@ -44,6 +44,7 @@ cc = "1"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 rustix = { version = "1", features = ["event", "fs", "pipe"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }

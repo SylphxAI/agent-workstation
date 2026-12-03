@@ -1,19 +1,7 @@
-//! Full-desktop takeover: noVNC page and WebSocket bridge to the VNC server.
+//! Full-desktop takeover over an authenticated binary WebSocket.
 //!
-//! [`Takeover`] serves an embedded noVNC page and bridges its WebSocket to a
-//! VNC server listening on a unix socket (`wayvnc --unix-socket`). Every
-//! endpoint requires the session token (query `token`, `Authorization:
-//! Bearer`, or the HttpOnly cookie the page sets). The bridge parses the RFB
-//! client stream and forwards keyboard, pointer and clipboard messages only
-//! while [`ControlGate::human_may_input`] holds; anything it cannot parse
-//! closes the connection. The VNC server must offer security type None: the
-//! token is the authentication.
-//!
-//! Endpoints (relative to the page URL): `ws` (binary RFB), `state` (JSON),
-//! `events` (server-sent state and optional input events), `take` and `release` (POST,
-//! `{"note": "..."}` of at most [`MAX_NOTE_CHARS`] characters). A Wayland-backed
-//! session also serves `clipboard?since=<control start>` (UTF-8 paste via POST,
-//! selection changes via SSE), restricted to the current human control cycle.
+//! Input and UTF-8 clipboard commits are scoped to one human control cycle.
+//! Frame delivery is driven by Wayland damage and receiver acknowledgments.
 //!
 //! The page can be served two ways, together or alone: on its own listener
 //! ([`TakeoverConfig::bind`]), and mounted in the caller's HTTP server under
@@ -31,7 +19,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 #[cfg(target_os = "linux")]
 use axum::extract::DefaultBodyLimit;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use axum::extract::ws::Message;
 use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
@@ -46,13 +34,9 @@ use chrono::{DateTime, Utc};
 #[cfg(target_os = "linux")]
 use futures::FutureExt;
 use futures::Stream;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use futures::{SinkExt, StreamExt};
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -63,10 +47,6 @@ use crate::gate::{ControlGate, Holder};
 
 /// Longest hand-back note accepted, in characters.
 pub const MAX_NOTE_CHARS: usize = 2000;
-/// Largest ClientCutText payload the bridge buffers.
-#[cfg(any(unix, test))]
-const MAX_CUT_TEXT: usize = 16 << 20;
-
 /// Where and how the takeover server listens.
 #[derive(Clone)]
 pub struct TakeoverConfig {
@@ -107,7 +87,7 @@ impl std::fmt::Debug for TakeoverConfig {
 pub struct TakeoverStatus {
     /// Current control holder: `"agent"` or `"human"`.
     pub holder: String,
-    /// Token-authenticated noVNC URL, when takeover is enabled.
+    /// Token-authenticated takeover URL, when takeover is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_url: Option<String>,
     /// When the human took control, if `"human"`.
@@ -125,7 +105,7 @@ pub struct TakeoverStatus {
 }
 
 impl TakeoverStatus {
-    /// Build status from a session's [`ControlGate`], optional noVNC URL, and browser liveness.
+    /// Build status from a session's [`ControlGate`], optional takeover URL, and browser liveness.
     pub fn from_gate(
         gate: &ControlGate,
         takeover_url: Option<String>,
@@ -249,9 +229,8 @@ struct Shared {
     cookie: String,
     public: std::sync::RwLock<Public>,
     browser_exited: Arc<std::sync::atomic::AtomicBool>,
-    vnc: PathBuf,
     #[cfg(target_os = "linux")]
-    wayland: Option<PathBuf>,
+    wayland: PathBuf,
     gate: Arc<ControlGate>,
     stop: watch::Receiver<bool>,
     input_context: Option<InputContextSource>,
@@ -277,13 +256,13 @@ impl Shared {
 }
 
 impl Takeover {
-    /// Bind and serve the page and bridge for the VNC server at `vnc_socket`.
+    /// Bind and serve the page and bridge for the display at `wayland`.
     pub async fn start(
         config: TakeoverConfig,
-        vnc_socket: PathBuf,
+        wayland: PathBuf,
         gate: Arc<ControlGate>,
     ) -> Result<Takeover> {
-        Self::start_with_liveness(config, vnc_socket, gate, Arc::default(), None, None).await
+        Self::start_with_liveness(config, wayland, gate, Arc::default(), None).await
     }
 
     /// Start with editable target and focus metadata on the authenticated
@@ -291,20 +270,18 @@ impl Takeover {
     /// control; a viewer joining mid-cycle gets its own initial snapshot.
     pub async fn start_with_input_context(
         config: TakeoverConfig,
-        vnc_socket: PathBuf,
+        wayland: PathBuf,
         gate: Arc<ControlGate>,
         source: InputContextSource,
     ) -> Result<Takeover> {
-        Self::start_with_liveness(config, vnc_socket, gate, Arc::default(), None, Some(source))
-            .await
+        Self::start_with_liveness(config, wayland, gate, Arc::default(), Some(source)).await
     }
 
     pub(crate) async fn start_with_liveness(
         config: TakeoverConfig,
-        vnc_socket: PathBuf,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] wayland: PathBuf,
         gate: Arc<ControlGate>,
         browser_exited: Arc<std::sync::atomic::AtomicBool>,
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] wayland: Option<PathBuf>,
         input_context: Option<InputContextSource>,
     ) -> Result<Takeover> {
         let token = match config.token {
@@ -335,7 +312,6 @@ impl Takeover {
             cookie: format!("awt{}", &random_token()?[..8]),
             public: std::sync::RwLock::new(Public::new(base)?),
             browser_exited,
-            vnc: vnc_socket,
             #[cfg(target_os = "linux")]
             wayland,
             gate,
@@ -549,28 +525,7 @@ macro_rules! assets {
 }
 
 static ASSETS: &[(&str, &[u8])] = assets! {
-    "index.html", "app.js", "app.css", "input.js", "viewport.js", "novnc/LICENSE.txt", "novnc/docs/LICENSE.MPL-2.0",
-    "novnc/core/base64.js", "novnc/core/crypto/aes.js", "novnc/core/crypto/bigint.js",
-    "novnc/core/crypto/crypto.js", "novnc/core/crypto/des.js", "novnc/core/crypto/dh.js",
-    "novnc/core/crypto/md5.js", "novnc/core/crypto/rsa.js", "novnc/core/decoders/copyrect.js",
-    "novnc/core/decoders/h264.js", "novnc/core/decoders/hextile.js", "novnc/core/decoders/jpeg.js",
-    "novnc/core/decoders/raw.js", "novnc/core/decoders/rre.js", "novnc/core/decoders/tight.js",
-    "novnc/core/decoders/tightpng.js", "novnc/core/decoders/zlib.js", "novnc/core/decoders/zrle.js",
-    "novnc/core/deflator.js", "novnc/core/display.js", "novnc/core/encodings.js",
-    "novnc/core/inflator.js", "novnc/core/input/domkeytable.js", "novnc/core/input/fixedkeys.js",
-    "novnc/core/input/gesturehandler.js", "novnc/core/input/keyboard.js",
-    "novnc/core/input/keysym.js", "novnc/core/input/keysymdef.js", "novnc/core/input/util.js",
-    "novnc/core/input/vkeys.js", "novnc/core/input/xtscancodes.js", "novnc/core/ra2.js",
-    "novnc/core/rfb.js", "novnc/core/util/browser.js", "novnc/core/util/cursor.js",
-    "novnc/core/util/element.js", "novnc/core/util/events.js", "novnc/core/util/eventtarget.js",
-    "novnc/core/util/int.js", "novnc/core/util/logging.js", "novnc/core/util/strings.js",
-    "novnc/core/websock.js", "novnc/vendor/pako/lib/utils/common.js",
-    "novnc/vendor/pako/lib/zlib/adler32.js",
-    "novnc/vendor/pako/lib/zlib/crc32.js", "novnc/vendor/pako/lib/zlib/deflate.js",
-    "novnc/vendor/pako/lib/zlib/inffast.js",
-    "novnc/vendor/pako/lib/zlib/inflate.js", "novnc/vendor/pako/lib/zlib/inftrees.js",
-    "novnc/vendor/pako/lib/zlib/messages.js", "novnc/vendor/pako/lib/zlib/trees.js",
-    "novnc/vendor/pako/lib/zlib/zstream.js",
+    "index.html", "app.js", "app.css", "input.js", "viewport.js", "stream.js", "raster.js"
 };
 
 fn serve_asset(path: &str) -> Response {
@@ -641,10 +596,6 @@ fn snapshot(shared: &Shared) -> (serde_json::Value, String, Option<DateTime<Utc>
         }
     };
     json["browser_running"] = running.into();
-    #[cfg(target_os = "linux")]
-    if shared.wayland.is_some() {
-        json["wayland_clipboard"] = true.into();
-    }
     (json, format!("{key} browser={running}"), since)
 }
 
@@ -859,9 +810,7 @@ fn clipboard_cycle(s: &Shared, uri: &Uri) -> std::result::Result<DateTime<Utc>, 
 
 #[cfg(target_os = "linux")]
 async fn paste(State(s): State<Arc<Shared>>, uri: Uri, body: Bytes) -> StatusCode {
-    let Some(socket) = s.wayland.clone() else {
-        return StatusCode::NOT_FOUND;
-    };
+    let socket = s.wayland.clone();
     let since = match clipboard_cycle(&s, &uri) {
         Ok(since) => since,
         Err(status) => return status,
@@ -893,9 +842,7 @@ async fn paste(State(s): State<Arc<Shared>>, uri: Uri, body: Bytes) -> StatusCod
 
 #[cfg(target_os = "linux")]
 async fn clipboard_events(State(s): State<Arc<Shared>>, uri: Uri) -> Response {
-    let Some(socket) = s.wayland.clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let socket = s.wayland.clone();
     let since = match clipboard_cycle(&s, &uri) {
         Ok(since) => since,
         Err(status) => return status.into_response(),
@@ -951,257 +898,136 @@ async fn clipboard_events(State(s): State<Arc<Shared>>, uri: Uri) -> Response {
 }
 
 async fn ws(State(s): State<Arc<Shared>>, up: WebSocketUpgrade) -> Response {
-    up.protocols(["binary"])
+    up.protocols(["waystream.v1"])
+        .max_message_size(1024)
+        .max_frame_size(1024)
         .on_upgrade(move |socket| bridge(socket, s))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn bridge(socket: WebSocket, s: Arc<Shared>) {
     let mut stop = s.stop.clone();
     tokio::select! {
         biased;
         _ = stopped(&mut stop) => {},
-        _ = bridge_until_disconnected(socket, &s) => {},
+        result = bridge_until_disconnected(socket, &s) => {
+            if let Err(e) = result { tracing::warn!(error = %e, "desktop stream closed"); }
+        }
     }
 }
 
-#[cfg(unix)]
-async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) {
-    let vnc = match UnixStream::connect(&s.vnc).await {
-        Ok(v) => v,
-        Err(e) => return tracing::warn!(error = %e, "takeover: VNC socket unreachable"),
-    };
-    let (mut vnc_rx, mut vnc_tx) = vnc.into_split();
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let (mut filter, mut buf) = (RfbFilter::default(), vec![0u8; 64 << 10]);
-    let may_input = || s.gate.human_may_input();
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ViewerMessage {
+    Pointer {
+        since: DateTime<Utc>,
+        x: u32,
+        y: u32,
+        mask: u16,
+    },
+    Key {
+        since: DateTime<Utc>,
+        name: String,
+        down: bool,
+    },
+    Reset {
+        since: DateTime<Utc>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> {
+    use crate::waystream::stream::{Update, produce};
+    use std::collections::VecDeque;
+    use tokio::sync::{Semaphore, mpsc};
+
+    // Four ordered frames cover RTT at 60 Hz without an unbounded queue. TCP
+    // controls network congestion; these credits cover end-to-end rendering.
+    const WINDOW: usize = 4;
+    let (updates, mut rx) = mpsc::channel::<Update>(WINDOW);
+    let credits = Arc::new(Semaphore::new(WINDOW));
+    let feed = produce(s.wayland.clone(), credits, updates);
+    tokio::pin!(feed);
+    let (mut output, mut input) = socket.split();
+    let mut outstanding = VecDeque::new();
+    let mut next = 0u32;
+    let mut size = (0, 0);
+    let mut holder = s.gate.subscribe();
+    let mut cycle = None;
+    let mut device: Option<crate::wayland::ViewerInput> = None;
     loop {
         tokio::select! {
-            n = vnc_rx.read(&mut buf) => match n {
-                Ok(n) if n > 0 => {
-                    if ws_tx.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
+            outcome = &mut feed => return outcome,
+            changed = holder.changed() => {
+                if changed.is_err() { return Ok(()); }
+                let same = matches!(*holder.borrow_and_update(), Holder::Human { since, .. } if Some(since) == cycle);
+                if !same { device = None; cycle = None; }
             },
-            msg = ws_rx.next() => match msg {
-                Some(Ok(Message::Binary(data))) => match filter.feed(&data, &may_input) {
-                    Ok((out, inputs)) => {
-                        if inputs > 0 {
-                            s.gate.note_input();
-                        }
-                        if let Some((x, y)) = filter.pointer.take() {
-                            s.gate.note_pointer(f64::from(x), f64::from(y));
-                        }
-                        if !out.is_empty() && vnc_tx.write_all(&out).await.is_err() {
-                            break;
-                        }
-                        if inputs > 0 {
-                            s.note_input_activity();
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "takeover: closing RFB connection");
-                        break;
-                    }
+            update = rx.recv() => {
+                let Some(update) = update else { return (&mut feed).await; };
+                size = (update.width, update.height);
+                let mut payload = Vec::with_capacity(update.payload.len() + 4);
+                payload.extend_from_slice(&next.to_le_bytes());
+                payload.extend_from_slice(&update.payload);
+                if output.send(Message::Binary(payload.into())).await.is_err() { return Ok(()); }
+                outstanding.push_back((next, update.credit));
+                next = next.wrapping_add(1);
+            },
+            message = input.next() => match message {
+                Some(Ok(Message::Binary(ack))) if ack.len() == 4 => {
+                    let seq = u32::from_le_bytes(ack.as_ref().try_into().expect("checked size"));
+                    if !outstanding.front().is_some_and(|(first, _)| *first == seq) { return Ok(()); }
+                    outstanding.pop_front();
                 },
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                _ => break,
-            },
-        }
-    }
-    let _ = ws_tx.send(Message::Close(None)).await;
-}
-
-#[cfg(not(unix))]
-async fn bridge(socket: WebSocket, s: Arc<Shared>) {
-    tracing::warn!(
-        vnc = %s.vnc.display(),
-        "takeover: Unix VNC socket bridge is unavailable on this platform"
-    );
-    drop(socket);
-}
-
-/// Parses the RFB client-to-server stream and drops input while the person
-/// may not drive the display.
-#[cfg(any(unix, test))]
-#[derive(Debug, Default)]
-struct RfbFilter {
-    /// 0 ProtocolVersion, 1 security type, 2 ClientInit, 3 normal messages.
-    phase: u8,
-    buf: Vec<u8>,
-    /// Position of the last pointer event forwarded, until taken.
-    pointer: Option<(u16, u16)>,
-}
-
-#[cfg(any(unix, test))]
-impl RfbFilter {
-    /// Bytes to forward and how many input messages among them, or why the
-    /// stream must close.
-    fn feed(
-        &mut self,
-        data: &[u8],
-        may_input: &dyn Fn() -> bool,
-    ) -> Result<(Vec<u8>, usize), String> {
-        self.buf.extend_from_slice(data);
-        let (mut out, mut inputs, mut at) = (Vec::new(), 0, 0);
-        while let Some(len) = self.frame_len(&self.buf[at..])? {
-            let frame = &self.buf[at..at + len];
-            // Key, pointer, clipboard, QEMU key and desktop resize act on the display.
-            let input = self.phase == 3 && matches!(frame[0], 4 | 5 | 6 | 251 | 255);
-            if !input || may_input() {
-                out.extend_from_slice(frame);
-                inputs += usize::from(input);
-                if input && frame[0] == 5 {
-                    self.pointer = Some((
-                        u16::from_be_bytes([frame[2], frame[3]]),
-                        u16::from_be_bytes([frame[4], frame[5]]),
-                    ));
-                }
+                Some(Ok(Message::Text(text))) => {
+                    let Ok(event) = serde_json::from_str::<ViewerMessage>(&text) else { return Ok(()); };
+                    let since = match &event {
+                        ViewerMessage::Pointer { since, x, y, mask } if *x < size.0 && *y < size.1 && *mask < 512 => *since,
+                        ViewerMessage::Key { since, name, .. } if !name.is_empty() && name.len() <= 32 && !name.chars().any(char::is_control) => *since,
+                        ViewerMessage::Reset { since } => *since,
+                        _ => continue,
+                    };
+                    if s.gate.with_human_control(since, false, || Ok(())).is_err() { continue; }
+                    if cycle != Some(since) { device = None; cycle = Some(since); }
+                    if matches!(event, ViewerMessage::Reset { .. }) { device = None; continue; }
+                    if device.is_none() {
+                        let path = s.wayland.clone();
+                        device = Some(tokio::task::spawn_blocking(move || crate::wayland::ViewerInput::open(&path))
+                            .await.map_err(|e| Error::Process(format!("viewer seat: {e}")))??);
+                    }
+                    let d = device.as_mut().expect("input device opened");
+                    let commit = {
+                        let _shutdown = s.control.lock().unwrap_or_else(|p| p.into_inner());
+                        if s.is_stopped() { return Ok(()); }
+                        s.gate.with_human_control(since, true, || match event {
+                            ViewerMessage::Pointer { x, y, mask, .. } => {
+                                d.pointer(x, y, mask, size)?;
+                                s.gate.note_pointer(f64::from(x), f64::from(y));
+                                Ok(())
+                            },
+                            ViewerMessage::Key { name, down, .. } => d.key(&name, down),
+                            ViewerMessage::Reset { .. } => Ok(()),
+                        })
+                    };
+                    if commit.is_ok() { s.note_input_activity(); }
+                    else { device = None; }
+                },
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+                _ => return Ok(()),
             }
-            self.phase = (self.phase + 1).min(3);
-            at += len;
         }
-        self.buf.drain(..at);
-        Ok((out, inputs))
     }
+}
 
-    /// Length of the complete frame at the start of `b`; `None` until it has arrived.
-    fn frame_len(&self, b: &[u8]) -> Result<Option<usize>, String> {
-        let Some(&kind) = b.first() else {
-            return Ok(None);
-        };
-        let need = |n: usize| (b.len() >= n).then_some(n);
-        let be16 = |i: usize| {
-            b.get(i..i + 2)
-                .map(|s| usize::from(u16::from_be_bytes([s[0], s[1]])))
-        };
-        Ok(match (self.phase, kind) {
-            (0, _) if b.len() < 12 => None,
-            (0, _) if &b[..12] == b"RFB 003.008\n" => Some(12),
-            (0, _) => return Err("unsupported RFB version (3.8 required)".into()),
-            (1, 1) => Some(1),
-            (1, t) => return Err(format!("security type {t} refused (None required)")),
-            (2, _) => Some(1),
-            (_, 0) => need(20),
-            (_, 2) => be16(2).and_then(|n| need(4 + 4 * n)),
-            (_, 3) | (_, 150) => need(10),
-            (_, 4) => need(8),
-            // The marker bit selects the extended (7-byte) pointer event.
-            (_, 5) => b
-                .get(1)
-                .and_then(|m| need(if m & 0x80 != 0 { 7 } else { 6 })),
-            (_, 6) => match b
-                .get(4..8)
-                .map(|s| i32::from_be_bytes([s[0], s[1], s[2], s[3]]).unsigned_abs() as usize)
-            {
-                Some(n) if n > MAX_CUT_TEXT => {
-                    return Err(format!("clipboard of {n} bytes refused"));
-                }
-                Some(n) => need(8 + n),
-                None => None,
-            },
-            (_, 248) => b.get(8).and_then(|&n| need(9 + usize::from(n))),
-            (_, 251) => b.get(6).and_then(|&n| need(8 + 16 * usize::from(n))),
-            (_, 255) => match b.get(1) {
-                None => None,
-                Some(0) => need(12),
-                Some(s) => return Err(format!("QEMU message {s} refused")),
-            },
-            (_, t) => return Err(format!("unknown RFB message type {t}")),
-        })
-    }
+#[cfg(not(target_os = "linux"))]
+async fn bridge(socket: WebSocket, _s: Arc<Shared>) {
+    drop(socket);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use tokio::net::UnixListener;
-    #[cfg(unix)]
-    use tokio_tungstenite::tungstenite::Message as WsMessage;
-
-    const HELLO: &[u8] = b"RFB 003.008\n\x01\x01";
-    const KEY: [u8; 8] = [4, 1, 0, 0, 0, 0, 0, 0x61];
-    const POINTER: [u8; 6] = [5, 1, 0, 10, 0, 20];
-    const UPDATE: [u8; 10] = [3, 1, 0, 0, 0, 0, 5, 0, 3, 32];
-
-    fn stream(extra: &[&[u8]]) -> Vec<u8> {
-        let mut v = HELLO.to_vec();
-        extra.iter().for_each(|e| v.extend_from_slice(e));
-        v
-    }
-
-    #[test]
-    fn input_is_forwarded_only_when_allowed_even_byte_by_byte() {
-        let encodings: &[u8] = &[2, 0, 0, 2, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21];
-        let cut: &[u8] = &[6, 0, 0, 0, 0, 0, 0, 3, b'a', b'b', b'c'];
-        let all = stream(&[encodings, &KEY, &POINTER, cut, &UPDATE]);
-        let control = stream(&[encodings, &UPDATE]);
-        for chunk in [1, 3, all.len()] {
-            for (allowed, expected, inputs) in [(false, &control, 0), (true, &all, 3)] {
-                let mut f = RfbFilter::default();
-                let (mut out, mut n) = (Vec::new(), 0);
-                for c in all.chunks(chunk) {
-                    let (o, i) = f.feed(c, &|| allowed).unwrap();
-                    out.extend(o);
-                    n += i;
-                }
-                assert_eq!(
-                    (&out, n),
-                    (expected, inputs),
-                    "chunk {chunk} allowed {allowed}"
-                );
-                assert!(f.buf.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn unknown_messages_and_other_security_close_the_stream() {
-        assert!(
-            RfbFilter::default()
-                .feed(&stream(&[&[7, 0, 0]]), &|| true)
-                .is_err()
-        );
-        assert!(
-            RfbFilter::default()
-                .feed(b"RFB 003.008\n\x02", &|| true)
-                .is_err()
-        );
-        assert!(
-            RfbFilter::default()
-                .feed(b"RFB 003.003\n", &|| true)
-                .is_err()
-        );
-        let huge = stream(&[&[6, 0, 0, 0, 0x7f, 0, 0, 0]]);
-        assert!(RfbFilter::default().feed(&huge, &|| true).is_err());
-        let qemu = stream(&[&[255, 0, 0, 1, 0, 0, 0, 0x61, 0, 0, 0, 30]]);
-        assert_eq!(
-            RfbFilter::default().feed(&qemu, &|| false).unwrap(),
-            (HELLO.to_vec(), 0)
-        );
-    }
-
-    #[cfg(unix)]
-    async fn http(addr: SocketAddr, request: &str) -> String {
-        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(request.as_bytes()).await.unwrap();
-        let mut out = String::new();
-        tcp.read_to_string(&mut out).await.unwrap();
-        out
-    }
-
-    #[test]
-    fn forwarded_pointer_events_report_their_position() {
-        let mut f = RfbFilter::default();
-        f.feed(&stream(&[&POINTER]), &|| false).unwrap();
-        assert_eq!(f.pointer, None, "dropped input moves nothing");
-        f.feed(&POINTER, &|| true).unwrap();
-        assert_eq!(f.pointer, Some((10, 20)));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn editable_events_are_authenticated_cycle_scoped_bounded_and_deduplicated() {
         use http_body_util::BodyExt as _;
@@ -1349,10 +1175,9 @@ mod tests {
                 public_url: Some(Url::parse("https://desk.example/").unwrap()),
                 token: Some("test-token".into()),
             },
-            dir.path().join("vnc.sock"),
+            dir.path().join("nonexistent-wayland.sock"),
             gate.clone(),
             Arc::default(),
-            Some(dir.path().join("nonexistent-wayland.sock")),
             None,
         )
         .await
@@ -1428,7 +1253,7 @@ mod tests {
             public_url: Some(Url::parse("https://desk.example/old/").unwrap()),
             token: Some("t0k".into()),
         };
-        let t = Takeover::start(config, dir.path().join("vnc.sock"), gate)
+        let t = Takeover::start(config, dir.path().join("nonexistent-wayland.sock"), gate)
             .await
             .unwrap();
         assert_eq!(t.local_addr(), None);
@@ -1493,95 +1318,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gone.status(), StatusCode::GONE);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn bridge_drops_input_until_a_person_takes_control() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("vnc.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let gate = ControlGate::new();
-        let config = TakeoverConfig {
-            token: Some("t0k".into()),
-            ..Default::default()
-        };
-        let t = Takeover::start(config, sock, gate.clone()).await.unwrap();
-        let addr = t.local_addr().unwrap();
-        let get = |path: &str, extra: &str| {
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}Connection: close\r\n\r\n")
-        };
-        assert!(
-            http(addr, &get("/state", ""))
-                .await
-                .starts_with("HTTP/1.1 401")
-        );
-        assert!(
-            http(addr, &get("/state?token=nope", ""))
-                .await
-                .starts_with("HTTP/1.1 403")
-        );
-        let page = http(addr, &get("/?token=t0k", "")).await;
-        let set_cookie = page
-            .lines()
-            .find_map(|l| l.strip_prefix("set-cookie: "))
-            .expect("the page sets its cookie")
-            .to_string();
-        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-        assert!(set_cookie.contains("=t0k; Path=/; HttpOnly; SameSite=Strict"));
-        let cookie_name = set_cookie.split('=').next().unwrap();
-        let cookie = format!("Cookie: {cookie_name}=t0k\r\n");
-        assert!(
-            http(addr, &get("/state", &cookie))
-                .await
-                .contains(r#""holder":"agent""#)
-        );
-        let foreign = format!("{cookie}Origin: http://127.0.0.1:1\r\n");
-        assert!(
-            http(addr, &get("/state", &foreign))
-                .await
-                .starts_with("HTTP/1.1 403")
-        );
-        let long = format!(r#"{{"note":"{}"}}"#, "x".repeat(MAX_NOTE_CHARS + 1));
-        let post = format!(
-            "POST /release HTTP/1.1\r\nHost: {addr}\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{long}",
-            long.len()
-        );
-        assert!(http(addr, &post).await.starts_with("HTTP/1.1 400"));
-
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=t0k"))
-            .await
-            .unwrap();
-        let (mut vnc, _) = listener.accept().await.unwrap();
-        vnc.write_all(b"RFB 003.008\n").await.unwrap();
-        assert_eq!(
-            ws.next().await.unwrap().unwrap().into_data().as_ref(),
-            b"RFB 003.008\n"
-        );
-        let send = |b: &[u8]| WsMessage::Binary(Bytes::copy_from_slice(b));
-        let mut read = async |n: usize| {
-            let mut v = vec![0; n];
-            vnc.read_exact(&mut v).await.unwrap();
-            v
-        };
-        ws.send(send(&stream(&[&KEY, &POINTER, &UPDATE])))
-            .await
-            .unwrap();
-        assert_eq!(read(HELLO.len() + UPDATE.len()).await, stream(&[&UPDATE]));
-        gate.take(Some("tester".into()));
-        ws.send(send(&KEY)).await.unwrap();
-        assert_eq!(read(KEY.len()).await, KEY);
-        gate.release(None);
-        ws.send(send(&[&POINTER[..], &UPDATE].concat()))
-            .await
-            .unwrap();
-        assert_eq!(read(UPDATE.len()).await, UPDATE);
-        ws.send(send(&[9])).await.unwrap();
-        assert_eq!(
-            vnc.read(&mut [0; 1]).await.unwrap(),
-            0,
-            "unknown type closes the bridge"
-        );
-        t.shutdown().await;
     }
 }

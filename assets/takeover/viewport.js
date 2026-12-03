@@ -1,5 +1,5 @@
-// One coordinate space for painting, mouse input and touch. noVNC paints at
-// framebuffer size and owns the protocol; this surface owns the camera.
+// One coordinate space for painting, mouse input and touch. The stream paints at
+// framebuffer size; this surface owns the camera.
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const middle = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -192,7 +192,7 @@ export function createViewport({ screen, frame, cursor, send, focus, enabled, ch
         paint();
       } else {
         const dx = mid.x - pinch.wheel.x, dy = mid.y - pinch.wheel.y;
-        // Finger motion follows page motion; RFB wheel direction is opposite.
+        // Finger motion follows page motion; desktop wheel direction is opposite.
         const horizontal = Math.abs(dx) > Math.abs(dy), delta = horizontal ? dx : dy;
         const count = Math.min(6, Math.floor(Math.abs(delta) / 18));
         if (count) {
@@ -237,7 +237,7 @@ export function createViewport({ screen, frame, cursor, send, focus, enabled, ch
       if (trackpad) lastTap = { ...p, at: performance.now() };
       else point(toDesktop(p));
       click(1, true);
-      // Report the actual RFB pixel after the press/release, before the
+      // Report the actual desktop pixel after the press/release, before the
       // trusted touchend returns. Focus may change the viewport geometry.
       onTap?.({ x: Math.round(pos.x), y: Math.round(pos.y), trackpad });
     }
