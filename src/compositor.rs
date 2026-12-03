@@ -177,11 +177,26 @@ async fn observe_focus(socket: &Path, pid: u32) -> Result<()> {
             "compositor refused window subscription".into(),
         ));
     }
+    let mut requested = None;
     loop {
         ipc_send(&mut stream, 4, b"").await?; // GET_TREE
         let (tree, changed) = ipc_reply(&mut stream, 4).await?;
         if focused_process(&tree, pid) {
             return Ok(());
+        }
+        // A mapped browser surface can exist without keyboard focus. We own
+        // this private startup seat: ask Sway to focus the browser's own
+        // container once, then verify the seat state instead of assuming it.
+        let mut windows = Vec::new();
+        collect_windows(&tree, &mut windows);
+        if let Some(window) = windows.iter().find(|w| w.pid == Some(pid))
+            && requested != Some(window.id)
+        {
+            requested = Some(window.id);
+            match focus_window(socket, window.id).await {
+                Ok(()) | Err(Error::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            }
         }
         if changed {
             // An event preceding the reply may be newer than its tree snapshot.
@@ -511,6 +526,36 @@ mod tests {
             ipc_send(&mut stream, 4, br#"{"nodes":[]}"#).await.unwrap();
             request(&mut stream, 4, b"").await;
             ipc_send(&mut stream, 4, br#"{"nodes":[{"pid":42,"focused":true}]}"#)
+                .await
+                .unwrap();
+        });
+        wait_for_focus(&path, 42, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_focuses_a_mapped_browser_and_verifies_the_seat() {
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut watch, _) = listener.accept().await.unwrap();
+            request(&mut watch, 2, br#"["window"]"#).await;
+            ipc_send(&mut watch, 2, br#"{"success":true}"#)
+                .await
+                .unwrap();
+            request(&mut watch, 4, b"").await;
+            ipc_send(&mut watch, 4, br#"{"nodes":[{"type":"con","id":15,"pid":42,"focused":false,"rect":{}},{"type":"con","id":16,"pid":43,"focused":true,"rect":{}}]}"#).await.unwrap();
+            let (mut command, _) = listener.accept().await.unwrap();
+            request(&mut command, 0, b"[con_id=15] focus").await;
+            ipc_send(&mut command, 0, br#"[{"success":true}]"#)
+                .await
+                .unwrap();
+            request(&mut watch, 4, b"").await;
+            ipc_send(&mut watch, 4, br#"{"nodes":[{"pid":42,"focused":true}]}"#)
                 .await
                 .unwrap();
         });
