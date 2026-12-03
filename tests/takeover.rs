@@ -887,12 +887,11 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
         .call(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({"source": r#"
-        const subscribe = EventSource.prototype.addEventListener;
-        EventSource.prototype.addEventListener = function(type, callback, options) {
-            return subscribe.call(this, type, type === 'input' ? event => {
-                callback(event);
-                window.context = JSON.parse(event.data);
-            } : callback, options);
+        window.EventSource = class extends EventSource {
+            constructor(url) {
+                super(url);
+                super.addEventListener('input', event => { window.context = JSON.parse(event.data); });
+            }
         };
     "#}),
         )
