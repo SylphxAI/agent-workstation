@@ -1,0 +1,15 @@
+[package]
+name = "hq599-p3-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+agent-workstation = { path = "../../.." }
+rustix = { version = "1", features = ["fs", "event", "time"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
