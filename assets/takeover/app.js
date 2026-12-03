@@ -1,9 +1,12 @@
-// Takeover page: the desktop over noVNC, gated by who holds control.
+// Takeover page: the desktop over the desktop stream, gated by who holds control.
 import { createSoftKeyboard, desktopShortcut, requiresKeyboardGesture } from './input.js';
 import { createViewport } from './viewport.js';
-import RFB from './novnc/core/rfb.js';
-import KeyTable from './novnc/core/input/keysym.js';
-import keysyms from './novnc/core/input/keysymdef.js';
+import { DesktopStream } from './stream.js';
+const KeyTable = {
+  XK_Escape: 'Escape', XK_Tab: 'Tab', XK_Control_L: 'Control', XK_Alt_L: 'Alt', XK_Super_L: 'Meta', XK_Shift_L: 'Shift',
+  XK_Left: 'Left', XK_Up: 'Up', XK_Down: 'Down', XK_Right: 'Right', XK_Home: 'Home', XK_End: 'End',
+  XK_BackSpace: 'Backspace', XK_Return: 'Return', XK_Delete: 'Delete',
+};
 
 const $ = id => document.getElementById(id);
 // The token now lives in an HttpOnly cookie; keep it out of history and screenshots.
@@ -14,10 +17,10 @@ const CONNECT_MS = 8_000;
 let browserRunning = true;
 const mac = /mac/i.test(navigator.userAgentData?.platform || navigator.platform);
 const modalOpen = () => !!document.querySelector('dialog[open]');
-let rfb = null, connected = false, holder = 'agent', since = null, deadline = 0;
+let stream = null, connected = false, holder = 'agent', since = null, deadline = 0;
 let retryTimer, failures = 0, reconnecting = false;
 let link = 'Connecting…', latencyProbe = null;
-let waylandClipboard = false, remoteClip = '', clipSource = null, generation = 0;
+let remoteClip = '', clipSource = null, generation = 0;
 let feedbackTimer, pendingCopy, clipDialog, releasing = false;
 let pasteQueue = Promise.resolve();
 const canInput = () => connected && holder === 'human' && !releasing && !modalOpen();
@@ -37,9 +40,9 @@ const keyboard = createSoftKeyboard({
 
 const viewport = createViewport({
   screen: $('screen'), frame: $('frame'), cursor: $('cursor'), enabled: canInput,
-  send: (x, y, mask) => rfb?.sendPointer(x, y, mask),
+  send: (x, y, mask) => stream?.sendPointer(x, y, mask),
   onTap: keyboard.tap,
-  focus: () => { if (document.activeElement !== $('ime')) rfb?.focus({ preventScroll: true }); },
+  focus: () => { if (document.activeElement !== $('ime')) stream?.focus({ preventScroll: true }); },
   changed: ({ scale, fitted }) => {
     $('zoom').textContent = Math.round(scale * 100) + '%';
     $('fit').textContent = fitted ? 'Focus 100%' : 'Fit';
@@ -81,20 +84,20 @@ function scheduleRetry(reason) {
 
 function connect() {
   clearTimeout(retryTimer);
-  if (rfb) return;
+  if (stream) return;
   link = failures ? 'Reconnecting…' : 'Connecting…';
   showLink();
   const url = new URL('ws', location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  // The viewport owns pointer input; noVNC updates its native CSS cursor.
+  // The viewport owns pointer input and the local cursor.
   let connection;
   try {
-    connection = new RFB($('frame'), url.href, { wsProtocols: ['binary'], cursorTarget: $('screen') });
+    connection = new DesktopStream($('frame'), url.href, () => since);
   } catch {
     scheduleRetry('Could not connect');
     return;
   }
-  rfb = connection;
+  stream = connection;
   connection.viewOnly = !canInput();
   let canvas, timedOut = false;
   const handshake = setTimeout(() => {
@@ -105,7 +108,7 @@ function connect() {
     connection.disconnect();
   }, CONNECT_MS);
   const observer = new ResizeObserver(() => {
-    if (connected && rfb === connection) viewport.framebuffer(canvas.width, canvas.height);
+    if (connected && stream === connection) viewport.framebuffer(canvas.width, canvas.height);
   });
   connection.addEventListener('connect', () => {
     clearTimeout(handshake);
@@ -123,9 +126,9 @@ function connect() {
   connection.addEventListener('disconnect', () => {
     clearTimeout(handshake);
     observer.disconnect();
-    if (rfb !== connection) return;
+    if (stream !== connection) return;
     connected = false;
-    rfb = null;
+    stream = null;
     keyboard.reset();
     viewport.cancel();
     latencyProbe?.abort();
@@ -140,15 +143,13 @@ function connect() {
       scheduleRetry(timedOut ? 'Timed out' : 'Disconnected');
     }
   });
-  connection.addEventListener('clipboard', e => {
-    if (rfb === connection && !waylandClipboard && canSync()) receiveClipboard(e.detail.text);
-  });
+
 }
 
 $('reconnect').onclick = () => {
   clearTimeout(retryTimer);
   failures = 0;
-  if (!rfb) { connect(); return; }
+  if (!stream) { connect(); return; }
   // Only replace this WebSocket. Custody and the remote desktop are unchanged.
   viewport.cancel();
   reconnecting = true;
@@ -159,7 +160,7 @@ $('reconnect').onclick = () => {
   latencyProbe = null;
   link = 'Reconnecting…';
   render();
-  rfb.disconnect();
+  stream.disconnect();
 };
 setInterval(measureLatency, 8000);
 document.addEventListener('visibilitychange', measureLatency);
@@ -185,7 +186,10 @@ function render() {
     keyboard.suspend();
     clearSticky();
   }
-  if (rfb && rfb.viewOnly === canInput()) rfb.viewOnly = !canInput();
+  if (stream && stream.viewOnly === canInput()) {
+    if (!canInput()) stream.reset();
+    stream.viewOnly = !canInput();
+  }
   $('screen').dataset.viewOnly = String(!canInput());
   viewport.paintCursor();
   tickIdle();
@@ -204,7 +208,6 @@ function apply(state) {
   since = next;
   holder = state.holder;
   if (cycleChanged) keyboard.reset();
-  waylandClipboard = state.wayland_clipboard === true;
   browserRunning = state.browser_running !== false;
   deadline = holder === 'human' && state.idle_remaining_ms != null ? Date.now() + state.idle_remaining_ms : 0;
   render();
@@ -266,13 +269,13 @@ function clearSticky() {
 function tap(keysym, mods = []) {
   if (!canInput() || !keysym) return;
   const held = [...new Set([...sticky, ...mods])];
-  held.forEach(m => rfb.sendKey(m, null, true));
-  rfb.sendKey(keysym, null);
-  held.reverse().forEach(m => rfb.sendKey(m, null, false));
+  held.forEach(m => stream.sendKey(m, true));
+  stream.sendKey(keysym);
+  held.reverse().forEach(m => stream.sendKey(m, false));
   clearSticky();
 }
 function typeText(text) {
-  for (const ch of text) tap(ch === '\n' ? KeyTable.XK_Return : keysyms.lookup(ch.codePointAt(0)));
+  for (const ch of text) tap(ch === '\n' ? KeyTable.XK_Return : ch);
 }
 $('keys').addEventListener('click', e => {
   const b = e.target.closest('button');
@@ -309,7 +312,7 @@ ime.addEventListener('keydown', e => {
   const mods = [e.ctrlKey && KeyTable.XK_Control_L, e.altKey && KeyTable.XK_Alt_L, e.metaKey && KeyTable.XK_Super_L].filter(Boolean);
   if (e.shiftKey && e.key.length !== 1) mods.push(KeyTable.XK_Shift_L);
   if (NAMED[e.key]) { e.preventDefault(); tap(KeyTable[NAMED[e.key]], mods); }
-  else if (mods.length && e.key.length === 1 && !(e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); tap(keysyms.lookup(e.key.codePointAt(0)), mods); }
+  else if (mods.length && e.key.length === 1 && !(e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); tap(e.key, mods); }
 });
 ime.addEventListener('beforeinput', e => {
   if (canInput() && !e.isComposing && INPUT_KEYS[e.inputType]) { e.preventDefault(); tap(KeyTable[INPUT_KEYS[e.inputType]]); }
@@ -329,7 +332,7 @@ $('hud').addEventListener('pointerdown', e => {
 });
 $('kbd').onclick = keyboard.toggle; // keep focus inside the trusted activation
 
-// Capture keyboard chords before noVNC consumes target-phase events. Leave
+// Capture keyboard chords before the desktop consumes target-phase events. Leave
 // native paste's default action alone: it supplies text even where readText
 // is unavailable. A genuine Ctrl+V on a Mac has no native paste default.
 function handleShortcut(e, soft = false) {
@@ -341,7 +344,7 @@ function handleShortcut(e, soft = false) {
   e.stopPropagation();
   if (action.paste && action.read && !e.repeat) readLocalClipboard();
   if (action.key && (!action.copy || !e.repeat)) {
-    const keysym = KeyTable[NAMED[action.key]] ?? keysyms.lookup(action.key.codePointAt(0));
+    const keysym = KeyTable[NAMED[action.key]] ?? action.key;
     const mods = action.ctrl ? [KeyTable.XK_Control_L] : [];
     if (soft && e.shiftKey) mods.push(KeyTable.XK_Shift_L);
     tap(keysym, mods);
@@ -380,7 +383,7 @@ function syncClipboard() {
     resetClipboard();
     return;
   }
-  if (!waylandClipboard || clipSource || !since) return;
+  if (clipSource || !since) return;
   const source = new EventSource(clipURL());
   clipSource = source;
   const changed = (e, baseline) => {
@@ -400,13 +403,6 @@ document.addEventListener('visibilitychange', () => { syncClipboard(); updateCop
 
 function pasteText(text) {
   if (!canSync() || !text) return;
-  if (!waylandClipboard) {
-    // Standalone raw-RFB viewers have no Wayland socket. Keep their original
-    // VNC clipboard behavior; sessions never use this lossy legacy transport.
-    rfb.clipboardPasteFrom(text);
-    tap(KeyTable.XK_v, [KeyTable.XK_Control_L]);
-    return;
-  }
   const scope = generation, url = clipURL();
   pasteQueue = pasteQueue.then(async () => {
     if (!canSync() || generation !== scope) return;
@@ -429,7 +425,7 @@ function openClip(label, text, send) {
   $('clip-label').textContent = label;
   $('clip').value = text;
   $('clip-send').hidden = !send;
-  clipDialog = { send, connection: rfb, since };
+  clipDialog = { send, connection: stream, since };
   showDialog('clip-dlg');
   $('clip').select();
 }
@@ -438,7 +434,7 @@ $('clip-dlg').addEventListener('close', () => {
   clipDialog = null;
   $('clip').value = '';
   render();
-  if (dialog?.send && dialog.connection === rfb && dialog.since === since && $('clip-dlg').returnValue === 'ok') {
+  if (dialog?.send && dialog.connection === stream && dialog.since === since && $('clip-dlg').returnValue === 'ok') {
     pasteText(text);
   }
 });
@@ -507,7 +503,7 @@ async function copyLocal() {
 $('copy').onclick = $('copy-retry').onclick = copyLocal;
 
 // Control.
-$('take').onclick = () => post('take').then(() => { if (!viewport.coarse) rfb?.focus(); }).catch(e => feedback(e.message));
+$('take').onclick = () => post('take').then(() => { if (!viewport.coarse) stream?.focus(); }).catch(e => feedback(e.message));
 $('handback').onclick = () => { $('note').value = ''; showDialog('note-dlg'); };
 $('note-dlg').addEventListener('close', async () => {
   if ($('note-dlg').returnValue !== 'ok') { render(); return; }

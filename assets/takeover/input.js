@@ -12,7 +12,7 @@ export function desktopShortcut(e, mac) {
   }
   if (ctrl && !e.shiftKey && (key === 'c' || key === 'x')) return { copy: true };
   if (!mac) return null;
-  // Do not let noVNC hold a Super or AltGr modifier during a translated chord.
+  // Do not let the desktop hold a Super or AltGr modifier during a translated chord.
   if (key === 'meta' || key === 'alt') return { suppress: true };
   if (cmd) {
     if (key === 'arrowleft') return { key: 'Home' };

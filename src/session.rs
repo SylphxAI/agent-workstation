@@ -34,8 +34,6 @@ use crate::session_bus::SessionBus;
 use crate::takeover::{InputContext, InputContextSource, MAX_EDITABLE_RECTS};
 use crate::takeover::{Takeover, TakeoverConfig, TakeoverStatus};
 #[cfg(target_os = "linux")]
-use crate::vnc::Vnc;
-#[cfg(target_os = "linux")]
 use crate::wayland::{self, InputDevice};
 use crate::{
     Button, Frame, Input, PasskeyCredential, VirtualAuthenticatorId, VirtualAuthenticatorOptions,
@@ -60,8 +58,6 @@ pub struct SessionConfig {
     pub runtime_dir: PathBuf,
     /// Compositor binary.
     pub compositor: PathBuf,
-    /// VNC server binary.
-    pub vnc: PathBuf,
     /// Serve the takeover page; `None` disables takeover.
     pub takeover: Option<TakeoverConfig>,
     /// Human idle expiry; defaults to five minutes. None requires explicit hand-back.
@@ -69,7 +65,7 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    /// Defaults: `sway`, `wayvnc`, takeover on loopback.
+    /// Defaults: `sway`, takeover on loopback.
     pub fn new(profile: Profile, browser: BrowserConfig, runtime_dir: impl Into<PathBuf>) -> Self {
         Self {
             profile,
@@ -78,7 +74,6 @@ impl SessionConfig {
             proxy: None,
             runtime_dir: runtime_dir.into(),
             compositor: "sway".into(),
-            vnc: "wayvnc".into(),
             takeover: Some(TakeoverConfig::default()),
             human_idle_timeout: Some(crate::gate::IDLE_TIMEOUT),
         }
@@ -100,14 +95,10 @@ struct Processes {
 #[derive(Debug)]
 struct Viewer {
     page: Takeover,
-    #[cfg(target_os = "linux")]
-    vnc: Vnc,
 }
 
 impl Viewer {
     async fn shutdown(self) {
-        #[cfg(target_os = "linux")]
-        self.vnc.shutdown().await;
         self.page.shutdown().await;
     }
 }
@@ -131,8 +122,6 @@ pub struct DesktopSession {
     viewer: std::sync::Mutex<Option<Viewer>>,
     viewer_lifecycle: Mutex<()>,
     #[cfg(target_os = "linux")]
-    vnc_binary: PathBuf,
-    #[cfg(target_os = "linux")]
     browser_exited: Arc<std::sync::atomic::AtomicBool>,
     processes: Arc<std::sync::Mutex<Processes>>,
     #[cfg(target_os = "linux")]
@@ -151,7 +140,7 @@ pub struct DesktopSession {
 }
 
 impl DesktopSession {
-    /// Start the compositor, the browser, the VNC server and (when
+    /// Start the compositor, the browser and (when
     /// configured) the takeover page. Anything started is stopped again if a
     /// later step fails.
     #[cfg(target_os = "linux")]
@@ -281,7 +270,6 @@ impl DesktopSession {
             web: Mutex::new(web),
             viewer: std::sync::Mutex::default(),
             viewer_lifecycle: Mutex::new(()),
-            vnc_binary: config.vnc,
             browser_exited,
             processes,
             desktop_snap: std::sync::Mutex::new(DesktopSnapshotStore::scoped(format!(
@@ -369,7 +357,7 @@ impl DesktopSession {
         if self.viewer().is_some() {
             return Ok(());
         }
-        let (env, runtime_dir, socket, endpoint, browser_pid) = {
+        let (socket, endpoint, browser_pid) = {
             let mut processes = self.processes.lock().unwrap_or_else(|p| p.into_inner());
             let browser = processes.browser.as_mut().ok_or(Error::Closed)?;
             if !browser.is_running() {
@@ -378,15 +366,8 @@ impl DesktopSession {
             let endpoint = browser.endpoint().to_owned();
             let pid = browser.pid()?;
             let c = processes.compositor.as_ref().ok_or(Error::Closed)?;
-            (
-                c.client_env(),
-                c.runtime_dir().to_path_buf(),
-                c.socket_path(),
-                endpoint,
-                pid,
-            )
+            (c.socket_path(), endpoint, pid)
         };
-        let vnc = Vnc::start(&self.vnc_binary, &env, &runtime_dir).await?;
         let source = TakeoverInput {
             endpoint,
             browser_pid,
@@ -400,23 +381,14 @@ impl DesktopSession {
         });
         let page = Takeover::start_with_liveness(
             config,
-            vnc.socket().to_path_buf(),
+            socket,
             self.gate.clone(),
             self.browser_exited.clone(),
-            Some(socket),
             Some(input_context),
         )
-        .await;
-        match page {
-            Ok(page) => {
-                *self.viewer() = Some(Viewer { page, vnc });
-                Ok(())
-            }
-            Err(err) => {
-                vnc.shutdown().await;
-                Err(err)
-            }
-        }
+        .await?;
+        *self.viewer() = Some(Viewer { page });
+        Ok(())
     }
 
     /// Attaching a Wayland viewer requires Linux.
@@ -425,7 +397,7 @@ impl DesktopSession {
         Err(Error::Unsupported("desktop sessions require Linux".into()))
     }
 
-    /// Revoke the viewer, close its streams and stop VNC. Return control to the
+    /// Revoke the viewer and close its streams. Return control to the
     /// agent without stopping the browser, its CDP connection, or the display.
     /// Returns whether a viewer was detached or human control was reclaimed.
     pub async fn detach_takeover(&self, note: Option<String>) -> bool {
@@ -453,7 +425,7 @@ impl DesktopSession {
         self.viewer().as_ref().map(|v| v.page.url())
     }
 
-    /// Current takeover status including holder, noVNC URL, idle expiry and browser liveness.
+    /// Current takeover status including holder, takeover URL, idle expiry and browser liveness.
     pub fn takeover_status(&self) -> TakeoverStatus {
         let browser_running = self
             .processes
@@ -505,7 +477,7 @@ impl DesktopSession {
     }
 
     /// Close the session: new calls fail with [`Error::Closed`], calls in
-    /// flight finish first, then the takeover page, the VNC server, the
+    /// flight finish first, then the takeover page, the
     /// browser stop. The session bus and compositor remain available until
     /// the browser exits, so it can flush the profile. Safe to call from any
     /// holder of a shared reference, and more than once.

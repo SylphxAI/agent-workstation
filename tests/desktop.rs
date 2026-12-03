@@ -1,6 +1,6 @@
 //! Headful integration on a real headless-Wayland desktop.
 //!
-//! Runs only with `AGENT_WORKSTATION_HEADFUL=1`. Needs `sway`, `wayvnc` and a
+//! Runs only with `AGENT_WORKSTATION_HEADFUL=1`. Needs `sway` and a
 //! Chromium-family browser (`AGENT_WORKSTATION_BROWSER`, default
 //! `/usr/bin/chromium`); `AGENT_WORKSTATION_BROWSER_ARGS` adds browser flags.
 

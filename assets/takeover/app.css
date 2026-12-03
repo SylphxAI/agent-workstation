@@ -59,10 +59,9 @@ button.primary:not(:disabled):hover { background: #c4f9df; }
   -webkit-touch-callout: none;
 }
 /* Only the touch trackpad paints its own pointer; desktop uses the native cursor. */
-#screen[data-view-only="true"] { cursor: default !important; }
+#screen { cursor: default; }
 #screen[data-trackpad="true"] { cursor: none !important; }
 #frame { pointer-events: none; position: absolute; top: 0; left: 0; transform-origin: top left; }
-#frame > div { overflow: hidden !important; background: transparent !important; }
 #cursor { pointer-events: none; position: absolute; top: 0; left: 0; width: 23px; height: 27px; }
 #cursor path { fill: #10221c; stroke: #e9fff2; stroke-width: 2; stroke-linejoin: round; }
 #cursor.offscreen path { fill: var(--warning); stroke: #182326; }

@@ -12,6 +12,11 @@ was never published.
 
 ### Changed (breaking)
 
+- Takeover streams lossless desktop damage over the existing authenticated
+  WebSocket route. Linux no longer requires a VNC server; `Takeover::start`
+  now takes the Wayland socket and `SessionConfig::vnc` is removed. The page
+  and server must come from the same revision.
+
 - **One agent principal per session.** Web and desktop operations moved from
   `DesktopSession` to its `Agent` view, which `DesktopSession::lease(principal)`
   returns. Another principal gets `Error::Leased { principal, since }` until

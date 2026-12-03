@@ -1,5 +1,5 @@
-//! Takeover against a real headless sway + wayvnc. Runs only with
-//! `AGENT_WORKSTATION_HEADFUL=1` and `sway` and `wayvnc` on `PATH`.
+//! Takeover against a real headless Sway. Runs only with
+//! `AGENT_WORKSTATION_HEADFUL=1` and `sway` on `PATH`.
 
 #![cfg(target_os = "linux")]
 
@@ -11,87 +11,100 @@ use agent_workstation::cdp::Cdp;
 use agent_workstation::compositor::Compositor;
 use agent_workstation::gate::ControlGate;
 use agent_workstation::takeover::{Takeover, TakeoverConfig};
-use agent_workstation::vnc::Vnc;
 use agent_workstation::{BrowserConfig, Fingerprint};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
-/// Reads exact byte counts across WebSocket message boundaries.
-struct Rfb<S> {
+/// Independent receiver for the binary update stream under test.
+struct Viewer<S> {
     ws: S,
-    buf: Vec<u8>,
+    pixels: Vec<u8>,
+    sequence: u32,
 }
 
-impl<S> Rfb<S>
+impl<S> Viewer<S>
 where
     S: futures::Stream<Item = tokio_tungstenite::tungstenite::Result<Message>>
         + futures::Sink<Message>
         + Unpin,
     <S as futures::Sink<Message>>::Error: std::fmt::Debug,
 {
-    async fn read(&mut self, n: usize) -> Vec<u8> {
-        while self.buf.len() < n {
-            let msg = tokio::time::timeout(Duration::from_secs(10), self.ws.next())
-                .await
-                .expect("RFB read timed out");
-            match msg.expect("stream ended").expect("websocket error") {
-                Message::Binary(b) => self.buf.extend_from_slice(&b),
-                other => panic!("unexpected message {other:?}"),
+    async fn receive(&mut self, ack: bool) -> (u16, u16) {
+        let msg = tokio::time::timeout(Duration::from_secs(10), self.ws.next())
+            .await
+            .expect("desktop stream timed out")
+            .expect("desktop stream ended")
+            .unwrap();
+        let Message::Binary(b) = msg else {
+            panic!("expected a binary frame")
+        };
+        assert_eq!(
+            u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            self.sequence
+        );
+        self.sequence += 1;
+        let word = |at| u16::from_le_bytes(b[at..at + 2].try_into().unwrap());
+        let (w, h) = (word(4), word(6));
+        let count = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        let old = self.pixels.clone();
+        self.pixels.resize(usize::from(w) * usize::from(h) * 4, 0);
+        let decompressed_size = (12..12 + count * 10)
+            .step_by(10)
+            .filter(|&at| word(at + 8) == u16::MAX)
+            .map(|at| 3 * usize::from(word(at + 4)) * usize::from(word(at + 6)))
+            .sum();
+        let literals = if decompressed_size == 0 {
+            Vec::new()
+        } else {
+            lz4_flex::block::decompress(&b[12 + count * 10..], decompressed_size).unwrap()
+        };
+        let mut pos = 0;
+        for at in (12..12 + count * 10).step_by(10) {
+            let (x, y, rw, rh, src) = (
+                word(at),
+                word(at + 2),
+                word(at + 4),
+                word(at + 6),
+                word(at + 8),
+            );
+            for i in 0..rh {
+                let offset = 4 * (usize::from(y + i) * usize::from(w) + usize::from(x));
+                let n = 4 * usize::from(rw);
+                if src == u16::MAX {
+                    for p in self.pixels[offset..offset + n].as_chunks_mut::<4>().0 {
+                        p[..3].copy_from_slice(&literals[pos..pos + 3]);
+                        pos += 3;
+                    }
+                } else {
+                    let j = 4 * (usize::from(src + i) * usize::from(w) + usize::from(x));
+                    self.pixels[offset..offset + n].copy_from_slice(&old[j..j + n]);
+                }
             }
         }
-        self.buf.drain(..n).collect()
+        if ack {
+            self.ws.send(Message::Binary(b.slice(..4))).await.unwrap();
+        }
+        (w, h)
     }
 
-    async fn send(&mut self, bytes: &[u8]) {
+    async fn ack(&mut self, sequence: u32) {
         self.ws
-            .send(Message::Binary(bytes.to_vec().into()))
+            .send(Message::Binary(sequence.to_le_bytes().to_vec().into()))
             .await
             .unwrap();
     }
 
-    async fn init(&mut self) -> (u16, u16) {
-        assert_eq!(self.read(12).await, b"RFB 003.008\n");
-        self.send(b"RFB 003.008\n").await;
-        let count = self.read(1).await[0] as usize;
-        assert!(
-            self.read(count).await.contains(&1),
-            "VNC server offers security type None"
-        );
-        self.send(&[1]).await;
-        assert_eq!(self.read(4).await, [0, 0, 0, 0], "SecurityResult OK");
-        self.send(&[1]).await; // ClientInit, shared
-        let init = self.read(24).await;
-        let (width, height) = (
-            u16::from_be_bytes([init[0], init[1]]),
-            u16::from_be_bytes([init[2], init[3]]),
-        );
-        let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
-        self.read(name_len).await;
-        (width, height)
-    }
-
-    async fn pointer(&mut self, x: u16, y: u16) {
-        let [xh, xl] = x.to_be_bytes();
-        let [yh, yl] = y.to_be_bytes();
-        self.send(&[5, 0, xh, xl, yh, yl]).await;
-    }
-
-    async fn raw_frame(&mut self, width: u16, height: u16) -> Vec<u8> {
-        let [wh, wl] = width.to_be_bytes();
-        let [hh, hl] = height.to_be_bytes();
-        self.send(&[3, 0, 0, 0, 0, 0, wh, wl, hh, hl]).await;
-        let header = self.read(4).await;
-        assert_eq!(header[0], 0, "FramebufferUpdate");
-        assert_eq!(u16::from_be_bytes([header[2], header[3]]), 1);
-        assert_eq!(
-            self.read(12).await,
-            [0, 0, 0, 0, wh, wl, hh, hl, 0, 0, 0, 0],
-            "full Raw rectangle"
-        );
-        self.read(usize::from(width) * usize::from(height) * 4)
+    async fn pointer(&mut self, since: &str, x: u16, y: u16) {
+        self.ws
+            .send(Message::Text(
+                json!({"type":"pointer", "since":since, "x":x, "y":y, "mask":0})
+                    .to_string()
+                    .into(),
+            ))
             .await
+            .unwrap();
     }
 }
 
@@ -114,15 +127,14 @@ async fn takeover_streams_a_headless_sway_desktop() {
     let compositor = Compositor::start(Path::new("sway"), dir.path(), 1280, 800)
         .await
         .expect("compositor");
-    let wayvnc = Vnc::start(Path::new("wayvnc"), &compositor.client_env(), dir.path())
-        .await
-        .expect("wayvnc");
-    let vnc = wayvnc.socket().to_path_buf();
-
     let gate = ControlGate::new();
-    let takeover = Takeover::start(TakeoverConfig::default(), vnc, gate)
-        .await
-        .unwrap();
+    let takeover = Takeover::start(
+        TakeoverConfig::default(),
+        compositor.socket_path(),
+        gate.clone(),
+    )
+    .await
+    .unwrap();
     let addr = takeover.local_addr().unwrap();
     let url = takeover.url();
     let token = url
@@ -149,27 +161,94 @@ async fn takeover_streams_a_headless_sway_desktop() {
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}"))
         .await
         .unwrap();
-    let mut rfb = Rfb {
+    let mut stream = Viewer {
         ws,
-        buf: Vec::new(),
+        pixels: Vec::new(),
+        sequence: 0,
     };
-    let (width, height) = rfb.init().await;
-    assert_eq!((width, height), (1280, 800));
-    rfb.send(&[2, 0, 0, 1, 0, 0, 0, 0]).await; // SetEncodings: Raw
-    let [w0, w1] = width.to_be_bytes();
-    let [h0, h1] = height.to_be_bytes();
-    rfb.send(&[3, 0, 0, 0, 0, 0, w0, w1, h0, h1]).await;
-    // Keyboard input while the agent holds control is dropped, not fatal.
-    rfb.send(&[4, 1, 0, 0, 0, 0, 0, 0x61]).await;
-    let header = rfb.read(4).await;
-    assert_eq!(header[0], 0, "FramebufferUpdate");
+    assert_eq!(stream.receive(true).await, (1280, 800));
+    let since = chrono::Utc::now().to_rfc3339();
+    stream.pointer(&since, 60, 90).await;
+    assert_eq!(gate.pointer(), None);
+    // Dropping the router's stream while no damage is pending must end the connection.
+    takeover.shutdown().await;
+    assert!(!matches!(
+        stream.ws.next().await,
+        Some(Ok(Message::Binary(_)))
+    ));
+    compositor.shutdown().await;
+}
+
+#[tokio::test]
+async fn takeover_bounds_unacked_updates_and_resumes_with_current_pixels() {
+    if std::env::var("AGENT_WORKSTATION_HEADFUL").as_deref() != Ok("1") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = Compositor::start(Path::new("sway"), &dir.path().join("desktop"), 1280, 800)
+        .await
+        .unwrap();
+    let (browser, mut page) = launch_browser(&desktop, dir.path(), &["--kiosk"]).await;
+    page.call(
+        "Page.navigate",
+        json!({"url":"data:text/html,<style>html{background:rgb(10,55,77)}</style>"}),
+    )
+    .await
+    .unwrap();
+    wait_for(&mut page, "document.documentElement && getComputedStyle(document.documentElement).backgroundColor === 'rgb(10, 55, 77)'").await;
+    let gate = ControlGate::new();
+    let takeover = Takeover::start(TakeoverConfig::default(), desktop.socket_path(), gate)
+        .await
+        .unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/ws?{}",
+        takeover.local_addr().unwrap(),
+        takeover.url().query().unwrap()
+    ))
+    .await
+    .unwrap();
+    let mut viewer = Viewer {
+        ws,
+        pixels: Vec::new(),
+        sequence: 0,
+    };
+    viewer.receive(true).await;
+    for red in 20..=23 {
+        evaluate(
+            &mut page,
+            &format!("document.documentElement.style.backgroundColor = 'rgb({red}, 55, 77)'"),
+        )
+        .await;
+        let sent = viewer.sequence;
+        while viewer.pixels[0..3] != [77, 55, red] {
+            viewer.receive(false).await;
+            if viewer.pixels[0..3] != [77, 55, red] {
+                viewer.ack(viewer.sequence - 1).await;
+                assert_eq!(sent, 1, "unexpected update between controlled paints");
+            }
+        }
+    }
+    evaluate(
+        &mut page,
+        "document.documentElement.style.backgroundColor = 'rgb(90, 55, 77)'",
+    )
+    .await;
     assert!(
-        u16::from_be_bytes([header[2], header[3]]) >= 1,
-        "at least one rectangle"
+        tokio::time::timeout(Duration::from_millis(250), viewer.ws.next())
+            .await
+            .is_err(),
+        "fifth update exceeded receiver credits"
+    );
+    viewer.ack(viewer.sequence - 4).await;
+    viewer.receive(false).await;
+    assert_eq!(
+        &viewer.pixels[0..3],
+        &[77, 55, 90],
+        "did not resume at the latest damage"
     );
     takeover.shutdown().await;
-    wayvnc.shutdown().await;
-    compositor.shutdown().await;
+    browser.shutdown().await;
+    desktop.shutdown().await;
 }
 
 async fn launch_browser(compositor: &Compositor, dir: &Path, args: &[&str]) -> (Browser, Cdp) {
@@ -265,16 +344,12 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
     )
     .await;
 
-    let wayvnc = Vnc::start(
-        Path::new("wayvnc"),
-        &desktop.client_env(),
-        &dir.path().join("desktop"),
-    )
-    .await
-    .unwrap();
     let gate = ControlGate::new();
-    gate.take(None);
-    let takeover = Takeover::start(TakeoverConfig::default(), wayvnc.socket().into(), gate)
+    let agent_workstation::Holder::Human { since, .. } = gate.take(None) else {
+        panic!("human control required")
+    };
+    let since = since.to_rfc3339();
+    let takeover = Takeover::start(TakeoverConfig::default(), desktop.socket_path(), gate)
         .await
         .unwrap();
     let url = takeover.url();
@@ -285,22 +360,17 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
     ))
     .await
     .unwrap();
-    let mut rfb = Rfb {
+    let mut stream = Viewer {
         ws,
-        buf: Vec::new(),
+        pixels: Vec::new(),
+        sequence: 0,
     };
-    let (width, height) = rfb.init().await;
+    let (width, height) = stream.receive(true).await;
     assert_eq!((width, height), (1280, 800));
-    // Request little-endian 32-bit BGRX and Raw only, so no cursor rectangle can be mistaken for pixels.
-    rfb.send(&[
-        0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
-    ])
-    .await;
-    rfb.send(&[2, 0, 0, 1, 0, 0, 0, 0]).await;
     let points = [(360, 360), (640, 430), (930, 560)];
     let mut mismatches = Vec::new();
     for (step, (x, y)) in points.into_iter().enumerate() {
-        rfb.pointer(x, y).await;
+        stream.pointer(&since, x, y).await;
         wait_for(
             &mut page,
             &format!("JSON.stringify(window.hover) === '[{x},{y}]'"),
@@ -319,9 +389,10 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
         let expected = [77, 55, red];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let frame = loop {
-            let frame = rfb.raw_frame(width, height).await;
+            stream.receive(true).await;
+            let frame = &stream.pixels;
             // A new paint after the observed move rules out sampling a stale frame.
-            if pixel(&frame, 100, 650) == expected {
+            if pixel(frame, 100, 650) == expected {
                 break frame;
             }
             assert!(
@@ -334,7 +405,7 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
             .flat_map(|(px, py)| {
                 (py - 48..py + 48).flat_map(move |ry| (px - 48..px + 48).map(move |rx| (rx, ry)))
             })
-            .filter(|&(px, py)| pixel(&frame, px, py) != expected)
+            .filter(|&(px, py)| pixel(frame, px, py) != expected)
             .count();
         mismatches.push(different);
     }
@@ -346,10 +417,9 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
     println!(
         "Raw framebuffer: {mismatches:?} non-background pixels across 27,648 sampled pixels per update"
     );
-    drop(rfb);
+    drop(stream);
     verify_viewer(dir.path(), &url, &mut page).await;
     takeover.shutdown().await;
-    wayvnc.shutdown().await;
     browser.shutdown().await;
     desktop.shutdown().await;
 }
@@ -813,6 +883,21 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
         )
         .await
         .unwrap();
+    viewer
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": r#"
+        const subscribe = EventSource.prototype.addEventListener;
+        EventSource.prototype.addEventListener = function(type, callback, options) {
+            return subscribe.call(this, type, type === 'input' ? event => {
+                callback(event);
+                window.context = JSON.parse(event.data);
+            } : callback, options);
+        };
+    "#}),
+        )
+        .await
+        .unwrap();
     let url = remote.takeover_url().unwrap();
     viewer
         .call("Page.navigate", json!({"url":url.as_str()}))
@@ -825,19 +910,20 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
         const ime = document.querySelector('#ime');
         for (const event of ['focus', 'blur']) ime.addEventListener(event, () => imeEdges.push(event));
         addEventListener('touchend', e => taps.push([e.isTrusted, e.defaultPrevented, document.activeElement === ime]));
-        const source = new EventSource('events');
-        source.addEventListener('input', e => window.context = JSON.parse(e.data));
         document.querySelector('#take').click();
     })()"#).await;
     wait_for(&mut viewer, "window.context?.rects.some(r => r[0] === 350 && r[1] === 275) && document.querySelector('#signal').dataset.state === 'control' && document.querySelector('#frame canvas').width === 800").await;
 
+    // A cold viewer can be connected before its viewport's first ResizeObserver.
+    // Observe the actual rendered framebuffer rather than treating canvas width as layout proof.
+    wait_for(&mut viewer, "document.querySelector('#frame canvas').getBoundingClientRect().width === 800 && document.querySelector('#frame').style.transform.startsWith('translate(')").await;
     touch_tap(&mut viewer, 195.0, 350.0).await; // Trackpad starts at desktop centre.
     assert_eq!(
         evaluate(&mut viewer, "taps.at(-1)").await,
         json!([true, true, true])
     );
     viewer
-        .call("Input.insertText", json!({"text":"x"}))
+        .call("Input.insertText", json!({"text":"X界"}))
         .await
         .unwrap();
     wait_for(&mut viewer, "window.context?.active === true").await;
@@ -868,7 +954,7 @@ async fn takeover_focuses_the_ime_on_trusted_touch_before_typing_remotely() {
             .eval("document.querySelector('#field').value")
             .await
             .unwrap(),
-        "x"
+        "X界"
     );
     drop(viewer);
     browser.shutdown().await;
