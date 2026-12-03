@@ -25,9 +25,11 @@ over the whole desktop.
     untrusted input/change events, not keyboard events; ordinary fills
     continue to use trusted browser input. Detached or replaced nodes fail
     closed.
-  - Snapshots include in-process child frames. Out-of-process (cross-site)
-    frames appear as an `Iframe` line without their content; reach them
-    through desktop operations.
+  - Accessibility snapshots include visible nested frames across renderer
+    boundaries and open shadow roots, with actionable document-bound refs.
+    Closed shadow roots are not traversed. A stateful caller can pass the latest
+    snapshot ID to `snapshot_delta(base)` for ordered line edits. Closing a modal
+    restores the previous outline with edits rather than retransmitting it.
 - **Desktop operations** through the Wayland output: full-desktop screenshots
   (`wlr-screencopy`), pointer input (`wlr-virtual-pointer`) including the back
   and forward buttons, keyboard input (`virtual-keyboard`, any Unicode text)

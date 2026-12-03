@@ -229,7 +229,7 @@ mod tests {
                     Some(Command::Open { .. }) => {
                         seen_commands.insert("open");
                     }
-                    Some(Command::Snapshot) => {
+                    Some(Command::Snapshot { .. }) => {
                         seen_commands.insert("snapshot");
                     }
                     Some(Command::Click { .. }) => {

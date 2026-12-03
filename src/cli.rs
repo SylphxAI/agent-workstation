@@ -149,7 +149,11 @@ pub enum Command {
     },
 
     /// Capture a structured accessibility/DOM snapshot with `@eN` refs.
-    Snapshot,
+    Snapshot {
+        /// Return an ordered JSON edit from this snapshot ID; resets if unknown.
+        #[arg(long)]
+        base: Option<String>,
+    },
 
     /// Click an element by `@eN` / `@<snap>:eN` ref or CSS selector.
     Click {

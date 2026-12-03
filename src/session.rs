@@ -825,6 +825,11 @@ impl<'a> Agent<'a> {
         self.web().await?.snapshot().await
     }
 
+    /// Accessibility edit relative to a caller's last snapshot, or a full reset.
+    pub async fn snapshot_delta(&self, base: &str) -> Result<crate::browser::SnapshotDelta> {
+        self.web().await?.snapshot_delta(base).await
+    }
+
     /// Resolve a snapshot ref in the active tab's top document without acting on it.
     pub async fn resolve_top_document_ref(
         &self,
