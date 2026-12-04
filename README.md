@@ -82,6 +82,27 @@ over the whole desktop.
   runtime directory, principals. No global state; HTTP only in the takeover
   server and the daemon.
 
+
+## Observability and recovery
+
+The daemon writes payload-free `workstation.wide_event.v1` NDJSON to stderr.
+Pass `--traceparent` (or `AGENT_TRACEPARENT`) to the CLI, or send a W3C
+version-00 `traceparent` header to the authenticated daemon API. Trace context
+is never forwarded to Chromium or page origins. Embedded callers can use
+`telemetry::Traceparent::scope` with their own `tracing` subscriber.
+
+Browser operations emit completion events. Snapshot sizes count UTF-8 outline
+text (or replacement text for a delta), not the JSON envelope. GPU labels come
+from Chromium's startup diagnostics, not raw driver strings or page scripts.
+Waystream uses interval summaries, not per-frame logs. Failed capture reopens
+once and resumes with a keyframe; a static screen is not a failed capture. CDP
+recovery reattaches to the same target, invalidates old snapshot refs, and never
+replays the interrupted command. A pending browser modal still requires an
+explicit decision. Queue loss is counted under `telemetry_drops`.
+
+The CLI keeps daemon error payloads off stderr. WebMCP confirmation details
+remain available as structured JSON on stdout with a nonzero exit status.
+
 ## Library
 
 ```rust,no_run

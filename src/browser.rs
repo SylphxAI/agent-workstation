@@ -18,9 +18,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, Disruption};
 use crate::error::{Error, Result};
 use crate::fingerprint::Fingerprint;
+use crate::telemetry::{self, Event, Metrics, Traceparent};
 
 mod extensions;
 pub(crate) mod in_context_fetch;
@@ -155,7 +156,8 @@ impl BrowserConfig {
         }
         cmd.envs(self.extra_env.iter().cloned())
             .envs(desktop_env.iter().cloned())
-            .envs(fp.launch_env());
+            .envs(fp.launch_env())
+            .env_remove("AGENT_TRACEPARENT");
         // Explicit session bus configuration wins over inherited or caller-provided
         // discovery hints. An empty address disables host session-bus discovery.
         if let Some((_, bus)) = desktop_env
@@ -240,7 +242,9 @@ impl Browser {
                 });
             }
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
+                if let Err(e) = child.kill().await {
+                    telemetry::fault("browser_launch_cleanup", &e.into());
+                }
                 return Err(Error::Timeout("browser DevTools endpoint".into()));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -279,18 +283,20 @@ impl Browser {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        let mut cdp = Cdp::connect(&self.endpoint).await.ok();
+        let mut cdp = soft("cdp_shutdown_connect", Cdp::connect(&self.endpoint).await);
         if let Some(cdp) = &mut cdp {
-            for page in cdp.pages().await.unwrap_or_default() {
+            for page in soft("cdp_shutdown_pages", cdp.pages().await).unwrap_or_default() {
                 if let Some(id) = page["targetId"].as_str() {
-                    let _ = cdp
-                        .call_in(
+                    soft(
+                        "cdp_shutdown_tab",
+                        cdp.call_in(
                             None,
                             "Target.closeTarget",
                             json!({ "targetId": id }),
                             Duration::from_secs(3),
                         )
-                        .await;
+                        .await,
+                    );
                 }
             }
             if self.wait_for_exit().await {
@@ -317,13 +323,20 @@ impl Browser {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 return;
             }
-            let _ =
-                tokio::time::timeout(Duration::from_secs(3), cdp.call("Browser.close", json!({})))
-                    .await;
+            soft(
+                "cdp_shutdown_browser",
+                cdp.call_in(None, "Browser.close", json!({}), Duration::from_secs(3))
+                    .await,
+            );
         }
         if !self.wait_for_exit().await {
-            tracing::warn!("browser did not exit gracefully; killing it");
-            let _ = self.child.kill().await;
+            telemetry::fault(
+                "browser_shutdown",
+                &Error::Timeout("browser shutdown".into()),
+            );
+            if let Err(e) = self.child.kill().await {
+                telemetry::fault("browser_kill", &e.into());
+            }
         }
     }
 
@@ -346,10 +359,13 @@ pub(crate) async fn editable_context(
     if width <= 0 || height <= 0 {
         return None;
     }
-    tokio::time::timeout(Duration::from_millis(300), read_editables(endpoint, window))
-        .await
-        .ok()
-        .flatten()
+    soft(
+        "cdp_editable_observer",
+        tokio::time::timeout(Duration::from_millis(300), read_editables(endpoint, window))
+            .await
+            .map_err(|_| Error::Timeout("editable observation".into())),
+    )
+    .flatten()
 }
 
 #[cfg(target_os = "linux")]
@@ -363,23 +379,24 @@ async fn read_editables(endpoint: &str, window: [i32; 4]) -> Option<crate::takeo
         hint: String,
         rects: Vec<[i32; 4]>,
     }
-    let mut cdp = Cdp::connect(endpoint).await.ok()?;
-    let pages = cdp.pages().await.ok()?;
+    let mut cdp = soft("cdp_editable_observer", Cdp::connect(endpoint).await)?;
+    let pages = soft("cdp_editable_observer", cdp.pages().await)?;
     if pages.len() > 64 {
         return None;
     }
     let mut selected = None;
     for page in pages {
         let target = page["targetId"].as_str()?;
-        let info = cdp
-            .call_in(
+        let info = soft(
+            "cdp_editable_observer",
+            cdp.call_in(
                 None,
                 "Browser.getWindowForTarget",
                 json!({"targetId": target}),
                 Duration::from_millis(100),
             )
-            .await
-            .ok()?;
+            .await,
+        )?;
         let bounds = &info["bounds"];
         if bounds["windowState"] == "minimized" {
             continue;
@@ -398,20 +415,24 @@ async fn read_editables(endpoint: &str, window: [i32; 4]) -> Option<crate::takeo
         if !(-2..=24).contains(&dw) || !(-2..=24).contains(&dh) {
             continue;
         }
-        let session = cdp.attach(target).await.ok()?;
-        let tree = cdp.call("Page.getFrameTree", json!({})).await.ok()?;
+        let session = soft("cdp_editable_observer", cdp.attach(target).await)?;
+        let tree = soft(
+            "cdp_editable_observer",
+            cdp.call("Page.getFrameTree", json!({})).await,
+        )?;
         let frame = &tree["frameTree"]["frame"];
         let frame_id = frame["id"].as_str()?;
         let loader_id = frame["loaderId"].as_str()?;
-        let world = cdp
-            .call(
+        let world = soft(
+            "cdp_editable_observer",
+            cdp.call(
                 "Page.createIsolatedWorld",
                 json!({
                     "frameId": frame_id, "worldName": "takeover-input-observer"
                 }),
             )
-            .await
-            .ok()?;
+            .await,
+        )?;
         let context = world["executionContextId"].as_i64()?;
         let visible = evaluate_input_probe(
             &mut cdp,
@@ -431,15 +452,16 @@ async fn read_editables(endpoint: &str, window: [i32; 4]) -> Option<crate::takeo
     let (session, context, frame, loader) = selected?;
     let expression = format!("{}({})", include_str!("browser/editable.js"), json!(window));
     let value = evaluate_input_probe(&mut cdp, &session, context, &expression).await?;
-    let current = cdp
-        .call_in(
+    let current = soft(
+        "cdp_editable_observer",
+        cdp.call_in(
             Some(&session),
             "Page.getFrameTree",
             json!({}),
             Duration::from_millis(100),
         )
-        .await
-        .ok()?;
+        .await,
+    )?;
     let current = &current["frameTree"]["frame"];
     if current["id"].as_str()? != frame || current["loaderId"].as_str()? != loader {
         return None;
@@ -470,8 +492,9 @@ async fn evaluate_input_probe(
     context: i64,
     expression: &str,
 ) -> Option<Value> {
-    let mut response = cdp
-        .call_in(
+    let mut response = soft(
+        "cdp_editable_observer",
+        cdp.call_in(
             Some(session),
             "Runtime.evaluate",
             json!({
@@ -480,12 +503,22 @@ async fn evaluate_input_probe(
             }),
             Duration::from_millis(100),
         )
-        .await
-        .ok()?;
+        .await,
+    )?;
     if response.get("exceptionDetails").is_some() {
         return None;
     }
     response.get_mut("result")?.as_object_mut()?.remove("value")
+}
+
+fn soft<T>(action: &'static str, result: Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            telemetry::fault(action, &error);
+            None
+        }
+    }
 }
 
 fn read_port_file(path: &Path) -> Option<(u16, String)> {
@@ -733,6 +766,8 @@ pub struct Web {
     nonce: String,
     snapshots: u64,
     capture: Capture,
+    cdp_reconnects: u64,
+    recovery_attempted: bool,
     /// Keys a page holds down (`key_down` without `key_up`), in press order.
     held: Vec<keys::Key>,
     /// Whether an origin-bound WebAuthn proxy ceremony lease is currently armed.
@@ -847,6 +882,8 @@ impl Web {
             nonce: nonce()?,
             snapshots: 0,
             capture: Capture::default(),
+            cdp_reconnects: 0,
+            recovery_attempted: false,
             held: Vec::new(),
             webauthn_proxy_active: Arc::new(AtomicBool::new(false)),
             webmcp_registry: webmcp::random_key()?,
@@ -866,7 +903,129 @@ impl Web {
                 web.new_tab("about:blank").await?;
             }
         }
+        web.observe_gpu().await;
         Ok(web)
+    }
+
+    async fn observe_gpu(&mut self) {
+        let event = Event::new("gpu_init");
+        if event.context().is_none() {
+            return;
+        }
+        let probe = async {
+            let mut probe = Cdp::connect(self.cdp.endpoint()).await?;
+            probe
+                .call_in(
+                    None,
+                    "SystemInfo.getInfo",
+                    json!({}),
+                    Duration::from_secs(2),
+                )
+                .await
+        };
+        let info = tokio::time::timeout(Duration::from_secs(2), probe)
+            .await
+            .unwrap_or_else(|_| Err(Error::Timeout("GPU information".into())));
+        let metrics = info.as_ref().map(gpu_metrics).unwrap_or_default();
+        event.finish(&info, metrics);
+    }
+
+    pub(super) async fn finish_action<T>(
+        &mut self,
+        event: Event,
+        result: &Result<T>,
+        mut metrics: Metrics,
+    ) {
+        if result.is_err() {
+            Traceparent::scope(event.context().or(Traceparent::current()), self.heal_cdp()).await;
+        }
+        metrics.cdp_reconnects = Some(self.cdp_reconnects);
+        metrics.cdp_event_drops = Some(self.cdp.dropped_events());
+        event.finish(result, metrics);
+    }
+
+    /// One bounded recovery per disruption, never replay a caller's action.
+    /// A known modal belongs to the caller: losing a command is not consent
+    /// to accept or dismiss a prompt (especially beforeunload).
+    pub(crate) async fn heal_cdp(&mut self) {
+        let Some(disruption) = self.cdp.disruption() else {
+            return;
+        };
+        if self.recovery_attempted || self.cdp.pending_dialog().is_some() {
+            return;
+        }
+        self.recovery_attempted = true;
+        let mut event = Event::new("cdp_recovery");
+        let (error, actuator) = match disruption {
+            Disruption::Socket => ("cdp_disconnected", "reattach_target"),
+            Disruption::Timeout => ("cdp_timeout", "interrupt_and_reattach"),
+            Disruption::RendererCrash => ("renderer_crash", "reload_renderer"),
+        };
+        event.mark(error);
+        let result =
+            tokio::time::timeout(Duration::from_secs(8), self.recover_target(disruption)).await;
+        let status = match result {
+            Ok(Ok(())) => {
+                self.recovery_attempted = false;
+                event.mark("renderer_responsive");
+                "self_healed"
+            }
+            Ok(Err(_)) => {
+                event.mark("recovery_failed");
+                "terminal_failure"
+            }
+            Err(_) => {
+                event.mark("recovery_deadline");
+                "terminal_failure"
+            }
+        };
+        event.complete(
+            status,
+            Some(error),
+            Some(actuator),
+            Metrics {
+                cdp_reconnects: Some(self.cdp_reconnects),
+                ..Metrics::default()
+            },
+        );
+    }
+
+    async fn recover_target(&mut self, disruption: Disruption) -> Result<()> {
+        let target = self.active.as_deref().ok_or(Error::Closed)?;
+        if disruption == Disruption::Timeout && self.cdp.is_healthy() {
+            let session = self.cdp.session_id().map(str::to_owned);
+            match self
+                .cdp
+                .call_in(
+                    session.as_deref(),
+                    "Runtime.terminateExecution",
+                    json!({}),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(Error::DialogOpen) => return Err(Error::DialogOpen),
+                Err(error) => telemetry::fault("cdp_interrupt", &error),
+            }
+        }
+        let mut cdp = Cdp::connect(self.cdp.endpoint()).await?;
+        cdp.call("Target.setDiscoverTargets", json!({"discover":true}))
+            .await?;
+        cdp.attach(target).await?;
+        if disruption == Disruption::RendererCrash {
+            cdp.call("Page.reload", json!({})).await?;
+        }
+        for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
+            cdp.call(domain, json!({})).await?;
+        }
+        cdp.call("Page.getFrameTree", json!({})).await?;
+        self.drop_refs("CDP target was recovered; take a new snapshot");
+        self.capture = Capture::default();
+        self.held.clear();
+        self.cdp = cdp;
+        self.cdp_reconnects = self.cdp_reconnects.saturating_add(1);
+        Ok(())
     }
 
     /// Observe a pending modal without issuing a renderer command.
@@ -877,16 +1036,33 @@ impl Web {
 
     /// Wait until the active tab has a modal, e.g. while using a second CDP connection.
     pub async fn wait_dialog(&mut self) -> Result<()> {
-        self.cdp.wait_dialog().await
+        let event = Event::new("wait_dialog");
+        let result = self.cdp.wait_dialog().await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
     }
 
     /// Explicitly accept or dismiss the active tab's modal.
     pub async fn handle_dialog(&mut self, accept: bool, prompt_text: Option<&str>) -> Result<()> {
+        let event = Event::new("handle_dialog");
+        let result = self.handle_dialog_inner(accept, prompt_text).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn handle_dialog_inner(&mut self, accept: bool, prompt_text: Option<&str>) -> Result<()> {
         self.cdp.handle_dialog(accept, prompt_text).await
     }
 
     /// Open tabs.
     pub async fn tabs(&mut self) -> Result<Vec<Tab>> {
+        let event = Event::new("tabs");
+        let result = self.tabs_inner().await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn tabs_inner(&mut self) -> Result<Vec<Tab>> {
         Ok(self
             .cdp
             .pages()
@@ -938,6 +1114,13 @@ impl Web {
 
     /// Open a tab at `url` and make it active.
     pub async fn new_tab(&mut self, url: &str) -> Result<String> {
+        let event = Event::new("new_tab");
+        let result = self.new_tab_inner(url).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn new_tab_inner(&mut self, url: &str) -> Result<String> {
         check_url(url)?;
         let r = self
             .browser_call("Target.createTarget", json!({ "url": "about:blank" }))
@@ -948,7 +1131,7 @@ impl Web {
             .to_string();
         self.select_tab(&id).await?;
         if url != "about:blank" {
-            self.navigate(url).await?;
+            self.navigate_page(url).await?;
         }
         Ok(id)
     }
@@ -958,7 +1141,7 @@ impl Web {
     pub async fn select_tab(&mut self, id: &str) -> Result<()> {
         // Held keys belong to the page that saw them go down.
         if self.active.is_some() {
-            let _ = self.release_keys().await;
+            soft("cdp_release_keys", self.release_keys().await);
         }
         self.held.clear();
         self.browser_call("Target.activateTarget", json!({ "targetId": id }))
@@ -1018,6 +1201,13 @@ impl Web {
     /// Navigate the active tab and wait for the load. Keyboard focus moves
     /// into the page, as after typing an address.
     pub async fn navigate(&mut self, url: &str) -> Result<String> {
+        let event = Event::new("navigate");
+        let result = self.navigate_page(url).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn navigate_page(&mut self, url: &str) -> Result<String> {
         check_url(url)?;
         self.drop_refs("the page navigated");
         let r = self
@@ -1034,6 +1224,13 @@ impl Web {
 
     /// History back (`-1`) or forward (`1`).
     pub async fn history(&mut self, delta: i64) -> Result<String> {
+        let event = Event::new("history");
+        let result = self.history_inner(delta).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn history_inner(&mut self, delta: i64) -> Result<String> {
         let h = self
             .cdp
             .call("Page.getNavigationHistory", json!({}))
@@ -1057,6 +1254,13 @@ impl Web {
 
     /// Reload the active tab.
     pub async fn reload(&mut self) -> Result<String> {
+        let event = Event::new("reload");
+        let result = self.reload_inner().await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn reload_inner(&mut self) -> Result<String> {
         self.drop_refs("the page reloaded");
         self.cdp.call("Page.reload", json!({})).await?;
         self.wait_loaded().await?;
@@ -1081,6 +1285,13 @@ impl Web {
 
     /// Visible text of the active tab (form field values are not included).
     pub async fn read(&mut self) -> Result<String> {
+        let event = Event::new("read");
+        let result = self.read_inner().await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn read_inner(&mut self) -> Result<String> {
         let r = self
             .cdp
             .call("Runtime.evaluate", json!({ "expression": "document.body ? document.body.innerText : ''", "returnByValue": true }))
@@ -1120,6 +1331,13 @@ impl Web {
     /// ref or CSS selector. Paths must be caller-owned and remain unchanged
     /// while Chromium reads them; Chromium and this process share the filesystem.
     pub async fn set_file_input_files(&mut self, target: &str, files: &[PathBuf]) -> Result<()> {
+        let event = Event::new("upload");
+        let result = self.set_file_input_files_inner(target, files).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn set_file_input_files_inner(&mut self, target: &str, files: &[PathBuf]) -> Result<()> {
         if files.is_empty() {
             return Err(Error::InvalidInput(
                 "at least one upload file is required".into(),
@@ -1209,6 +1427,13 @@ impl Web {
     /// Click the element `target` names (a ref or a CSS selector). Keys held
     /// with [`Web::key_down`] apply as modifiers.
     pub async fn click(&mut self, target: &str) -> Result<()> {
+        let event = Event::new("click");
+        let result = self.click_inner(target).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn click_inner(&mut self, target: &str) -> Result<()> {
         let node = self.resolve(target).await?;
         let (x, y) = self.center(&node, target).await?;
         if matches!(Locator::parse(target)?, Locator::Ref { .. }) {
@@ -1229,6 +1454,13 @@ impl Web {
     /// Replace the value of the field `target` names with `text`, typed as
     /// trusted input. The field keeps focus.
     pub async fn fill(&mut self, target: &str, text: &str) -> Result<()> {
+        let event = Event::new("type");
+        let result = self.fill_inner(target, text).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn fill_inner(&mut self, target: &str, text: &str) -> Result<()> {
         let node = self.resolve(target).await?;
         self.focus_and_clear(&node).await?;
         self.cdp
@@ -1242,6 +1474,18 @@ impl Web {
     /// Input/change events are dispatched but are not trusted keyboard events.
     /// The secret is never returned or included in protocol error messages.
     pub async fn fill_secret(
+        &mut self,
+        target: &str,
+        secret: &crate::Secret,
+        expect_origin: Option<&str>,
+    ) -> Result<()> {
+        let event = Event::new("type");
+        let result = self.fill_secret_inner(target, secret, expect_origin).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn fill_secret_inner(
         &mut self,
         target: &str,
         secret: &crate::Secret,
@@ -1290,9 +1534,11 @@ impl Web {
                 }),
             )
             .await;
-        let _ = self
-            .node_call(&node, "Runtime.releaseObject", json!({"objectId": object}))
-            .await;
+        soft(
+            "cdp_release_object",
+            self.node_call(&node, "Runtime.releaseObject", json!({"objectId": object}))
+                .await,
+        );
         let result = result.map_err(|_| Error::Protocol("secret insertion failed".into()))?;
         if result.get("exceptionDetails").is_some() {
             return Err(Error::Protocol("secret insertion failed".into()));
@@ -1308,6 +1554,13 @@ impl Web {
 
     /// Focus the element `target` names.
     pub async fn focus(&mut self, target: &str) -> Result<()> {
+        let event = Event::new("focus");
+        let result = self.focus_inner(target).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn focus_inner(&mut self, target: &str) -> Result<()> {
         let node = self.resolve(target).await?;
         self.focus_page().await?;
         self.node_call(&node, "DOM.focus", json!({ "backendNodeId": node.backend }))
@@ -1399,6 +1652,13 @@ impl Web {
     /// JSON value; `undefined` is `null`. A thrown exception is
     /// [`Error::Script`].
     pub async fn eval(&mut self, expression: &str) -> Result<Value> {
+        let event = Event::new("eval");
+        let result = self.eval_inner(expression).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn eval_inner(&mut self, expression: &str) -> Result<Value> {
         let r = self
             .cdp
             .call(
@@ -1424,6 +1684,13 @@ impl Web {
     /// The outer HTML of the element `target` names, or of the whole main
     /// document when `None`.
     pub async fn html(&mut self, target: Option<&str>) -> Result<String> {
+        let event = Event::new("html");
+        let result = self.html_inner(target).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn html_inner(&mut self, target: Option<&str>) -> Result<String> {
         let params = match target {
             Some(t) => json!({ "backendNodeId": self.resolve(t).await?.backend }),
             None => {
@@ -1440,6 +1707,13 @@ impl Web {
 
     /// Cookies sent to `urls` (the active page's URL when empty).
     pub async fn cookies(&mut self, urls: &[String]) -> Result<Vec<Cookie>> {
+        let event = Event::new("cookies");
+        let result = self.cookies_inner(urls).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn cookies_inner(&mut self, urls: &[String]) -> Result<Vec<Cookie>> {
         let urls = if urls.is_empty() {
             vec![self.current_url().await?]
         } else {
@@ -1455,6 +1729,13 @@ impl Web {
 
     /// Set cookies; each needs `url` or `domain`.
     pub async fn set_cookies(&mut self, cookies: &[Cookie]) -> Result<()> {
+        let event = Event::new("set_cookies");
+        let result = self.set_cookies_inner(cookies).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn set_cookies_inner(&mut self, cookies: &[Cookie]) -> Result<()> {
         if let Some(c) = cookies
             .iter()
             .find(|c| c.name.is_empty() || (c.url.is_none() && c.domain.is_none()))
@@ -1474,6 +1755,13 @@ impl Web {
     /// Delete cookies named `name` that `url` would receive (the active
     /// page's URL when `None`).
     pub async fn delete_cookies(&mut self, name: &str, url: Option<&str>) -> Result<()> {
+        let event = Event::new("delete_cookies");
+        let result = self.delete_cookies_inner(name, url).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn delete_cookies_inner(&mut self, name: &str, url: Option<&str>) -> Result<()> {
         let url = match url {
             Some(u) => u.to_string(),
             None => self.current_url().await?,
@@ -1486,6 +1774,13 @@ impl Web {
 
     /// Delete every cookie of the profile.
     pub async fn clear_cookies(&mut self) -> Result<()> {
+        let event = Event::new("clear_cookies");
+        let result = self.clear_cookies_inner().await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn clear_cookies_inner(&mut self) -> Result<()> {
         self.browser_call("Storage.clearCookies", json!({})).await?;
         Ok(())
     }
@@ -1494,6 +1789,13 @@ impl Web {
     /// [`MAX_PAGE_HEIGHT`]). Browser chrome and native dialogs are not in it;
     /// a desktop screenshot shows those.
     pub async fn page_screenshot(&mut self, full_page: bool) -> Result<PageImage> {
+        let event = Event::new("page_screenshot");
+        let result = self.page_screenshot_inner(full_page).await;
+        self.finish_action(event, &result, Metrics::default()).await;
+        result
+    }
+
+    async fn page_screenshot_inner(&mut self, full_page: bool) -> Result<PageImage> {
         let metrics = self.cdp.call("Page.getLayoutMetrics", json!({})).await?;
         let size = |v: &Value| {
             (
@@ -1698,13 +2000,19 @@ impl Web {
     }
 
     async fn center(&mut self, node: &NodeRef, target: &str) -> Result<(f64, f64)> {
-        let _ = self
+        if let Err(error) = self
             .node_call(
                 node,
                 "DOM.scrollIntoViewIfNeeded",
                 json!({ "backendNodeId": node.backend }),
             )
-            .await;
+            .await
+        {
+            if self.cdp.disruption().is_some() || matches!(error, Error::DialogOpen) {
+                return Err(error);
+            }
+            telemetry::fault("cdp_scroll_into_view", &error);
+        }
         let q = self
             .node_call(
                 node,
@@ -1783,8 +2091,11 @@ impl Web {
                 .await;
             match r {
                 Ok(v) if v["result"]["value"] == "complete" => return Ok(()),
-                Err(Error::DialogOpen) => return Err(Error::DialogOpen),
-                _ => {}
+                Err(e) if self.cdp.disruption().is_some() || matches!(e, Error::DialogOpen) => {
+                    return Err(e);
+                }
+                Err(e) => telemetry::fault("cdp_ready_state", &e),
+                Ok(_) => {}
             }
             if Instant::now() >= deadline {
                 return Err(Error::Timeout("page load".into()));
@@ -1802,6 +2113,45 @@ impl Web {
 
 /// Longest key hold.
 pub const MAX_HOLD: Duration = Duration::from_secs(10);
+
+fn gpu_metrics(info: &Value) -> Metrics {
+    let gpu = &info["gpu"];
+    let gl = gpu["auxAttributes"]["glRenderer"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let features = &gpu["featureStatus"];
+    let webgl2_status = gpu_feature(&features["webgl2"]);
+    let webgpu_status = gpu_feature(&features["webgpu"]);
+    let backend = if gl.contains("swiftshader") {
+        "swiftshader"
+    } else if gl.contains("lavapipe") || (gl.contains("vulkan") && gl.contains("llvmpipe")) {
+        "lavapipe"
+    } else if gl.contains("llvmpipe") {
+        "llvmpipe"
+    } else if webgl2_status == "software" {
+        "software_other"
+    } else if !gl.is_empty() && webgl2_status == "hardware" {
+        "hardware"
+    } else {
+        "unknown"
+    };
+    Metrics {
+        renderer_backend: Some(backend),
+        webgl2_status: Some(webgl2_status),
+        webgpu_status: Some(webgpu_status),
+        ..Metrics::default()
+    }
+}
+
+fn gpu_feature(value: &Value) -> &'static str {
+    match value.as_str() {
+        Some("enabled" | "enabled_on") => "hardware",
+        Some("unavailable_software" | "disabled_software" | "enabled_software") => "software",
+        Some("unavailable_off" | "disabled_off") => "disabled",
+        _ => "unknown",
+    }
+}
 
 fn point_quad(raw: &Value) -> Option<[f64; 8]> {
     let xs = raw.as_array()?;
@@ -2045,3 +2395,7 @@ mod handoff_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "browser/editable_tests.rs"]
 mod editable_tests;
+
+#[cfg(test)]
+#[path = "browser/recovery_tests.rs"]
+mod recovery_tests;

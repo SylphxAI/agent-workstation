@@ -22,7 +22,9 @@ pub(crate) async fn produce(
     credits: std::sync::Arc<Semaphore>,
     outgoing: mpsc::Sender<Update>,
 ) -> Result<()> {
-    let mut capture = DamageCapture::open(socket).await?;
+    use crate::telemetry::{Event, Metrics};
+    let mut capture = None;
+    let mut recovery: Option<(Event, &'static str)> = None;
     let mut current = Vec::new();
     let mut previous = Vec::new();
     let mut size = (0, 0);
@@ -32,7 +34,41 @@ pub(crate) async fn produce(
             .acquire_owned()
             .await
             .map_err(|_| Error::Closed)?;
-        let (width, height, damage) = capture.next(&mut current).await?;
+        let frame = async {
+            if capture.is_none() {
+                capture = Some(DamageCapture::open(socket.clone()).await?);
+            }
+            capture
+                .as_mut()
+                .expect("capture opened")
+                .next(&mut current)
+                .await
+        }
+        .await;
+        let (width, height, damage) = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                if let Some((mut event, code)) = recovery.take() {
+                    event.mark("capture_retry_failed");
+                    event.complete(
+                        "terminal_failure",
+                        Some(code),
+                        Some("reopen_capture"),
+                        Metrics {
+                            frame_drops: Some(2),
+                            ..Metrics::default()
+                        },
+                    );
+                    return Err(error);
+                }
+                let mut event = Event::new("waystream_recovery");
+                event.mark("capture_failed");
+                recovery = Some((event, error.code()));
+                capture = None;
+                size = (0, 0); // Full keyframe, no dependency on the pre-failure raster.
+                continue;
+            }
+        };
         let old_size = size;
         let (next, old, payload) = tokio::task::spawn_blocking(move || {
             let raster = |pixels, (width, height)| Raster {
@@ -63,6 +99,18 @@ pub(crate) async fn produce(
                 })
                 .await
                 .map_err(|_| Error::Closed)?;
+            if let Some((mut event, code)) = recovery.take() {
+                event.mark("keyframe_queued");
+                event.complete(
+                    "self_healed",
+                    Some(code),
+                    Some("reopen_capture"),
+                    Metrics {
+                        frame_drops: Some(1),
+                        ..Metrics::default()
+                    },
+                );
+            }
         }
     }
 }

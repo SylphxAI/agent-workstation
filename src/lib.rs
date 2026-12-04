@@ -41,6 +41,7 @@ pub mod session;
 mod session_bus;
 pub mod skills;
 pub mod takeover;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 #[cfg(target_os = "linux")]

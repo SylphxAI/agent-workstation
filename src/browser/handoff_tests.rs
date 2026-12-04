@@ -83,6 +83,8 @@ async fn fixture(gate: Arc<ControlGate>, fault: Fault) -> (Mutex<Web>, Arc<StdMu
             nonce: nonce().unwrap(),
             snapshots: 0,
             capture: Default::default(),
+            cdp_reconnects: 0,
+            recovery_attempted: false,
             held: vec![],
             webauthn_proxy_active: Arc::new(AtomicBool::new(false)),
             webmcp_registry: webmcp::random_key().unwrap(),

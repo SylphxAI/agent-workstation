@@ -84,11 +84,13 @@ impl Compositor {
                     runtime_dir.join("compositor.log").display()
                 )));
             }
-            if let Some(name) = find_socket(runtime_dir).filter(|_| ipc_socket.exists()) {
+            if let Some(name) = find_socket(runtime_dir)?.filter(|_| ipc_socket.exists()) {
                 break name;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill().await;
+                if let Err(e) = child.kill().await {
+                    crate::telemetry::fault("compositor_launch_cleanup", &e.into());
+                }
                 return Err(Error::Timeout("compositor socket".into()));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -151,7 +153,9 @@ impl Compositor {
 
     /// Stop the compositor (every client on it loses its display).
     pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
+        if let Err(e) = self.child.kill().await {
+            crate::telemetry::fault("compositor_shutdown", &e.into());
+        }
     }
 }
 
@@ -412,17 +416,22 @@ fn config_text(width: u32, height: u32) -> String {
     )
 }
 
-fn find_socket(dir: &Path) -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| {
-            n.strip_prefix("wayland-")
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .collect();
-    names.sort();
-    names.into_iter().next()
+fn find_socket(dir: &Path) -> Result<Option<String>> {
+    let mut name: Option<String> = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(next) = entry.file_name().into_string() else {
+            continue;
+        };
+        if next
+            .strip_prefix("wayland-")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            && name.as_ref().is_none_or(|first| &next < first)
+        {
+            name = Some(next);
+        }
+    }
+    Ok(name)
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
@@ -458,7 +467,7 @@ mod tests {
         ] {
             std::fs::write(d.path().join(n), "").unwrap();
         }
-        assert_eq!(find_socket(d.path()).as_deref(), Some("wayland-1"));
+        assert_eq!(find_socket(d.path()).unwrap().as_deref(), Some("wayland-1"));
     }
 
     #[test]

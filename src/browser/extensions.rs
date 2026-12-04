@@ -179,6 +179,8 @@ mod tests {
                 nonce: String::new(),
                 snapshots: 0,
                 capture: Default::default(),
+                cdp_reconnects: 0,
+                recovery_attempted: false,
                 held: vec![],
                 webauthn_proxy_active: Default::default(),
                 webmcp_registry: String::new(),

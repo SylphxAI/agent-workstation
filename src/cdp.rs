@@ -42,6 +42,13 @@ impl std::fmt::Debug for JavaScriptDialog {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Disruption {
+    Socket,
+    Timeout,
+    RendererCrash,
+}
+
 /// One CDP connection.
 pub struct Cdp {
     endpoint: String,
@@ -52,14 +59,15 @@ pub struct Cdp {
     sessions: HashMap<String, String>,
     dialogs: HashMap<String, JavaScriptDialog>,
     iframe_sessions: HashMap<String, String>,
-    healthy: bool,
+    disruption: Option<Disruption>,
+    dropped_events: u64,
 }
 
 impl std::fmt::Debug for Cdp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Cdp")
             .field("session_id", &self.session_id)
-            .field("healthy", &self.healthy)
+            .field("healthy", &self.is_healthy())
             .finish_non_exhaustive()
     }
 }
@@ -95,7 +103,8 @@ impl Cdp {
             sessions: HashMap::new(),
             dialogs: HashMap::new(),
             iframe_sessions: HashMap::new(),
-            healthy: true,
+            disruption: None,
+            dropped_events: 0,
         })
     }
 
@@ -105,7 +114,35 @@ impl Cdp {
 
     /// Whether the socket is still usable.
     pub fn is_healthy(&self) -> bool {
-        self.healthy
+        self.disruption != Some(Disruption::Socket)
+    }
+
+    pub(crate) fn disruption(&self) -> Option<Disruption> {
+        self.disruption
+    }
+
+    pub(crate) fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    fn enqueue(&mut self, event: Value) {
+        const MAX_EVENTS: usize = 1024;
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_front();
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            let mut receipt = crate::telemetry::Event::new("cdp_event_queue");
+            receipt.mark("event_queue_full");
+            receipt.complete(
+                "error",
+                Some("cdp_event_overflow"),
+                None,
+                crate::telemetry::Metrics {
+                    cdp_event_drops: Some(self.dropped_events),
+                    ..Default::default()
+                },
+            );
+        }
+        self.events.push_back(event);
     }
 
     /// Flat session commands go to (set by [`Cdp::attach`]).
@@ -174,16 +211,22 @@ impl Cdp {
                     return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                 }
                 if v.get("method").is_some() {
-                    self.events.push_back(v);
+                    self.enqueue(v);
                 }
                 if blocked(self) {
                     return Err(Error::DialogOpen);
                 }
             }
         };
-        tokio::time::timeout(timeout, wait)
-            .await
-            .map_err(|_| Error::Timeout(format!("{method} reply")))?
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                if self.disruption.is_none() {
+                    self.disruption = Some(Disruption::Timeout);
+                }
+                Err(Error::Timeout(format!("{method} reply")))
+            }
+        }
     }
 
     pub(crate) fn has_session(&self, id: &str) -> bool {
@@ -247,7 +290,7 @@ impl Cdp {
                 } else {
                     let event = self.observe_text(&text)?;
                     if event.get("method").is_some() {
-                        self.events.push_back(event);
+                        self.enqueue(event);
                     }
                     if blocked(self) {
                         return Err(Error::DialogOpen);
@@ -259,9 +302,15 @@ impl Cdp {
                 .map(|r| r.ok_or_else(|| Error::protocol("CDP batch result missing")))
                 .collect()
         };
-        tokio::time::timeout(CALL_TIMEOUT, wait)
-            .await
-            .map_err(|_| Error::Timeout("CDP renderer batch".into()))?
+        match tokio::time::timeout(CALL_TIMEOUT, wait).await {
+            Ok(result) => result,
+            Err(_) => {
+                if self.disruption.is_none() {
+                    self.disruption = Some(Disruption::Timeout);
+                }
+                Err(Error::Timeout("CDP renderer batch".into()))
+            }
+        }
     }
 
     /// Send without awaiting the reply, for a dedicated session whose events
@@ -279,8 +328,20 @@ impl Cdp {
         if let Some(s) = session_id {
             msg["sessionId"] = json!(s);
         }
-        if let Err(e) = self.ws.send(Message::Text(msg.to_string().into())).await {
-            self.healthy = false;
+        let sending = tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.ws.send(Message::Text(msg.to_string().into())),
+        )
+        .await;
+        let sending = match sending {
+            Ok(result) => result,
+            Err(_) => {
+                self.disruption = Some(Disruption::Socket);
+                return Err(Error::Timeout("CDP socket send".into()));
+            }
+        };
+        if let Err(e) = sending {
+            self.disruption = Some(Disruption::Socket);
             return Err(if private {
                 Error::protocol(format!("{method}: send failed"))
             } else {
@@ -340,7 +401,7 @@ impl Cdp {
                     return Ok(());
                 }
                 if event.get("method").is_some() {
-                    self.events.push_back(event);
+                    self.enqueue(event);
                 }
             }
         })
@@ -405,7 +466,7 @@ impl Cdp {
             };
             let frame = frame?;
             if frame.get("method").is_some() {
-                self.events.push_back(frame);
+                self.enqueue(frame);
             }
         }
         Err(Error::protocol("CDP event backlog"))
@@ -422,7 +483,7 @@ impl Cdp {
         while self.pending_dialog().is_none() {
             let frame = self.read_one().await?;
             if frame.get("method").is_some() {
-                self.events.push_back(frame);
+                self.enqueue(frame);
             }
         }
         Ok(())
@@ -480,6 +541,25 @@ impl Cdp {
             .map_err(|e| Error::protocol(format!("bad CDP frame: {e}")))?;
         let p = &value["params"];
         match value["method"].as_str() {
+            Some("Inspector.targetCrashed")
+                if self
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| value["sessionId"] == id) =>
+            {
+                self.disruption = Some(Disruption::RendererCrash);
+                return Err(Error::Process("active renderer crashed".into()));
+            }
+            Some("Target.targetCrashed")
+                if self
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| self.sessions.iter().find(|(_, s)| *s == id))
+                    .is_some_and(|(target, _)| p["targetId"] == target.as_str()) =>
+            {
+                self.disruption = Some(Disruption::RendererCrash);
+                return Err(Error::Process("active renderer crashed".into()));
+            }
             Some("Target.attachedToTarget") if p["targetInfo"]["type"] == "iframe" => {
                 if let (Some(child), Some(parent)) =
                     (p["sessionId"].as_str(), value["sessionId"].as_str())
@@ -519,12 +599,12 @@ impl Cdp {
             match self.ws.next().await {
                 Some(Ok(Message::Text(t))) => return Ok(t),
                 Some(Ok(Message::Close(_))) | None => {
-                    self.healthy = false;
+                    self.disruption = Some(Disruption::Socket);
                     return Err(Error::protocol("CDP socket closed"));
                 }
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => {
-                    self.healthy = false;
+                    self.disruption = Some(Disruption::Socket);
                     return Err(Error::protocol(format!("CDP socket: {e}")));
                 }
             }

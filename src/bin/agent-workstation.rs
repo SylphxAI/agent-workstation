@@ -31,6 +31,7 @@ use agent_workstation::cli::{
     Cli, ClientArgs, Command, DaemonArgs, DesktopClickTarget, DesktopCommand, TakeoverCommand,
     parse_desktop_click_target,
 };
+use agent_workstation::telemetry::{self, Traceparent};
 use agent_workstation::{
     BrowserConfig, Button, Cookie, DesktopAction, DesktopSession, Error, Holder, Input, NodeRef,
     Profile, Proxy, Secret, SecretResolver, SessionConfig, TreeOptions, WEBMCP_DEFAULT_TIMEOUT_MS,
@@ -212,7 +213,11 @@ async fn authenticate(
     next: Next,
 ) -> Result<Response, ApiError> {
     authorize(&app, request.headers())?;
-    Ok(next.run(request).await)
+    let parent = match request.headers().get("traceparent") {
+        Some(value) => value.to_str().ok().and_then(Traceparent::parse),
+        None => Traceparent::current(),
+    };
+    Ok(Traceparent::scope(parent, next.run(request)).await)
 }
 
 async fn supervise(
@@ -980,6 +985,7 @@ struct DaemonClient {
     host_header: String,
     connect_addr: String,
     token: String,
+    traceparent: Option<Traceparent>,
     principal: String,
     session_override: Option<String>,
     session_file: PathBuf,
@@ -988,16 +994,13 @@ struct DaemonClient {
 impl DaemonClient {
     fn from_args(args: &ClientArgs) -> Result<Self, String> {
         let base_url = url::Url::parse(&args.endpoint)
-            .map_err(|e| format!("invalid --endpoint {:?}: {e}", args.endpoint))?;
+            .map_err(|_| "invalid daemon --endpoint URL".to_owned())?;
         if base_url.scheme() != "http" {
-            return Err(format!(
-                "unsupported endpoint scheme {:?}: daemon client expects http://",
-                base_url.scheme()
-            ));
+            return Err("daemon client expects an http:// endpoint".into());
         }
         let host = base_url
             .host_str()
-            .ok_or_else(|| format!("--endpoint {:?} has no host", args.endpoint))?;
+            .ok_or_else(|| "daemon --endpoint has no host".to_owned())?;
         let port = base_url.port_or_known_default().unwrap_or(80);
         let connect_addr = format!("{host}:{port}");
         let host_header = match base_url.port() {
@@ -1023,6 +1026,7 @@ impl DaemonClient {
             host_header,
             connect_addr,
             token,
+            traceparent: args.traceparent.as_deref().and_then(Traceparent::parse),
             principal: args.principal.clone(),
             session_override: args.session.clone(),
             session_file,
@@ -1058,6 +1062,9 @@ impl DaemonClient {
             .header("host", &self.host_header)
             .header("authorization", format!("Bearer {}", self.token))
             .header("connection", "close");
+        if let Some(parent) = self.traceparent {
+            req_builder = req_builder.header("traceparent", parent.to_string());
+        }
         if body.is_some() {
             req_builder = req_builder.header("content-type", "application/json");
         }
@@ -1068,7 +1075,7 @@ impl DaemonClient {
         let resp = sender
             .send_request(req)
             .await
-            .map_err(|e| format!("request {method} {full_path} failed: {e}"))?;
+            .map_err(|_| "daemon HTTP request failed".to_owned())?;
         let status = resp.status();
         let bytes = resp
             .into_body()
@@ -1094,6 +1101,11 @@ impl DaemonClient {
         let (status, value) = self.request(method, path, body).await?;
         if status.is_success() {
             return Ok(value);
+        }
+        if status == StatusCode::FORBIDDEN
+            && value.get("code").and_then(Value::as_str) == Some("confirmation_required")
+        {
+            println!("{value}");
         }
         Err(format_daemon_error(status, &value))
     }
@@ -1175,22 +1187,32 @@ impl DaemonClient {
 }
 
 fn format_daemon_error(status: StatusCode, value: &Value) -> String {
-    if let Some(obj) = value.as_object() {
-        if obj.get("code").and_then(Value::as_str) == Some("confirmation_required") {
-            return value.to_string();
-        }
-        let code = obj.get("code").and_then(Value::as_str);
-        let msg = obj.get("message").and_then(Value::as_str);
-        match (code, msg) {
-            (Some(c), Some(m)) => return format!("{c}: {m} (HTTP {})", status.as_u16()),
-            (Some(c), None) => return format!("{c} (HTTP {})", status.as_u16()),
-            _ => {}
-        }
-    }
-    if let Some(s) = value.as_str() {
-        return format!("HTTP {}: {s}", status.as_u16());
-    }
-    format!("HTTP {}: {value}", status.as_u16())
+    // Daemon messages may include browser-controlled script errors, echoed
+    // input, page IDs, and protocol diagnostics. None belongs on stderr.
+    let code = match value.get("code").and_then(Value::as_str) {
+        Some("confirmation_required") => "confirmation_required (details on stdout)",
+        Some("human-in-control") => "human-in-control",
+        Some("leased") => "leased",
+        Some("stale-ref") => "stale-ref",
+        Some("stale-handoff") => "stale-handoff",
+        Some("script") => "script",
+        Some("dialog-open") => "dialog-open",
+        Some("no-active-dialog") => "no-active-dialog",
+        Some("protocol") => "protocol",
+        Some("starting") => "starting",
+        Some("timeout") => "timeout",
+        Some("not-found") => "not-found",
+        Some("invalid-input") => "invalid-input",
+        Some("unsupported") => "unsupported",
+        Some("process") => "process",
+        Some("profile") => "profile",
+        Some("refused") => "refused",
+        Some("closed") => "closed",
+        Some("io") => "io",
+        Some("unauthorized") => "unauthorized",
+        _ => "daemon request failed",
+    };
+    format!("{code} (HTTP {})", status.as_u16())
 }
 
 fn default_session_file() -> Result<PathBuf, String> {
@@ -1813,7 +1835,11 @@ async fn run_client(args: ClientArgs, cmd: Command) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_daemon(daemon_args: DaemonArgs, token: Option<String>) {
+async fn run_daemon(daemon_args: DaemonArgs, token: Option<String>, parent: Option<Traceparent>) {
+    if telemetry::init_stderr().is_err() {
+        eprintln!("agent-workstation: cannot initialize wide-event stderr sink");
+        std::process::exit(1);
+    }
     let opts = match Options::from_daemon_args(daemon_args) {
         Ok(o) => o,
         Err(e) => {
@@ -1879,6 +1905,9 @@ async fn run_daemon(daemon_args: DaemonArgs, token: Option<String>) {
             Arc::clone(&app),
             authenticate,
         ))
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            Traceparent::scope(parent, next.run(request))
+        }))
         .with_state(app);
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
@@ -1939,7 +1968,7 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
             let tree = adapter
                 .snapshot(opts)
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
             if as_json {
                 println!(
                     "{}",
@@ -1962,7 +1991,7 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
             let windows = adapter
                 .list_windows()
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
             if as_json {
                 println!(
                     "{}",
@@ -1984,7 +2013,7 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
             adapter
                 .act(DesktopAction::TypeText { text })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
             if as_json {
                 println!("{}", json!({ "ok": true }));
             } else {
@@ -1995,7 +2024,7 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
             adapter
                 .act(DesktopAction::PressKey { chord })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
             if as_json {
                 println!("{}", json!({ "ok": true }));
             } else {
@@ -2010,7 +2039,7 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
                     dy,
                 })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
             if as_json {
                 println!("{}", json!({ "ok": true }));
             } else {
@@ -2018,38 +2047,38 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
             }
         }
         DesktopCommand::Click { target, button, .. } => {
-            let node_ref = NodeRef::parse(&target).map_err(|e| format!("{}: {e}", e.code()))?;
+            let node_ref = NodeRef::parse(&target).map_err(|e| e.code().to_owned())?;
             adapter
                 .act(DesktopAction::Click {
                     target: node_ref,
                     button: button.map(Into::into),
                 })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
         }
         DesktopCommand::DoubleClick { target } => {
-            let node_ref = NodeRef::parse(&target).map_err(|e| format!("{}: {e}", e.code()))?;
+            let node_ref = NodeRef::parse(&target).map_err(|e| e.code().to_owned())?;
             adapter
                 .act(DesktopAction::DoubleClick { target: node_ref })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
         }
         DesktopCommand::Focus { target } => {
-            let node_ref = NodeRef::parse(&target).map_err(|e| format!("{}: {e}", e.code()))?;
+            let node_ref = NodeRef::parse(&target).map_err(|e| e.code().to_owned())?;
             adapter
                 .act(DesktopAction::Focus { target: node_ref })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
         }
         DesktopCommand::SetValue { target, value } => {
-            let node_ref = NodeRef::parse(&target).map_err(|e| format!("{}: {e}", e.code()))?;
+            let node_ref = NodeRef::parse(&target).map_err(|e| e.code().to_owned())?;
             adapter
                 .act(DesktopAction::SetValue {
                     target: node_ref,
                     value,
                 })
                 .await
-                .map_err(|e| format!("{}: {e}", e.code()))?;
+                .map_err(|e| e.code().to_owned())?;
         }
         DesktopCommand::Screenshot { .. } => {
             return Err(
@@ -2063,10 +2092,29 @@ async fn run_host_desktop(action: DesktopCommand, as_json: bool) -> Result<(), S
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => {
+            eprintln!("agent-workstation: {}; see --help", error.kind());
+            std::process::exit(2);
+        }
+    };
+    let parent = cli
+        .client
+        .traceparent
+        .as_deref()
+        .and_then(Traceparent::parse);
     match cli.command {
-        None => run_daemon(cli.daemon, cli.client.token).await,
-        Some(Command::Daemon(args)) => run_daemon(args, cli.client.token).await,
+        None => run_daemon(cli.daemon, cli.client.token, parent).await,
+        Some(Command::Daemon(args)) => run_daemon(args, cli.client.token, parent).await,
         Some(Command::Skills { topic, list }) => {
             print!("{}", agent_workstation::skills::render(topic, list));
         }

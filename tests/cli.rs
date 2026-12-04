@@ -486,8 +486,9 @@ async fn compact_cli_exercises_all_subcommands_against_daemon_wire_protocol() {
     ])
     .await;
     assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty());
-    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("confirmation_required"));
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("guarded"));
+    let error = String::from_utf8(refused.stdout).unwrap();
     assert!(error.contains(r#""code":"confirmation_required""#));
     assert!(error.contains(r#""text":"[redacted]""#));
     assert!(error.contains(r#""untrusted":true"#));
@@ -683,6 +684,12 @@ async fn headful_compact_cli_drives_real_daemon_session() {
         return;
     }
 
+    const TRACE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const COOKIE: &str = "fixture_cookie_private_908S";
+    const ASSERTION: &str = "fixture_passkey_assertion_private_u4kS";
+    const FORM: &str = "cli@example.com";
+    let trace_leak = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let page_observer = trace_leak.clone();
     // Minimal local HTTP fixture page
     let page = r#"<!doctype html><html><head><title>CLI Fixture</title></head><body>
         <label>Email <input id="email" aria-label="Email"></label>
@@ -694,9 +701,16 @@ async fn headful_compact_cli_drives_real_daemon_session() {
     let fixture_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = listener.accept().await {
+            let page_observer = page_observer.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf).await;
+                let n = s.read(&mut buf).await.unwrap_or_default();
+                if String::from_utf8_lossy(&buf[..n])
+                    .to_ascii_lowercase()
+                    .contains("traceparent:")
+                {
+                    page_observer.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
                     page.len()
@@ -752,6 +766,13 @@ async fn headful_compact_cli_drives_real_daemon_session() {
         .strip_prefix("agent-workstation listening on ")
         .unwrap_or_else(|| panic!("daemon failed to start: {line}"))
         .to_owned();
+    let lines_task = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            captured.push(line);
+        }
+        captured
+    });
     let endpoint = format!("http://{addr}");
     let session_file = dir.path().join("session.json").display().to_string();
     let profile_dir = dir.path().join("profile").display().to_string();
@@ -768,6 +789,7 @@ async fn headful_compact_cli_drives_real_daemon_session() {
                     &refs,
                     &[
                         ("AGENT_WORKSTATION_URL", &endpoint),
+                        ("AGENT_TRACEPARENT", TRACE),
                         ("AGENT_WORKSTATION_TOKEN", TOKEN),
                         ("AGENT_WORKSTATION_SESSION_FILE", &session_file),
                         ("AGENT_WORKSTATION_PROFILE_DIR", &profile_dir),
@@ -841,6 +863,21 @@ async fn headful_compact_cli_drives_real_daemon_session() {
         "{ev_text}"
     );
     assert!(!ev_text.contains(SENTINEL_SECRET));
+
+    let failure = exec(vec!["eval".into(), format!(
+        "document.cookie='demo={COOKIE}'; throw Error([document.cookie, pw.value, email.value, '{ASSERTION}', '{TOKEN}'].join('/'))"
+    )]).await;
+    assert!(!failure.status.success());
+    let stderr = String::from_utf8(failure.stderr).unwrap();
+    assert!(stderr.contains("script"));
+    for private in [TOKEN, SENTINEL_SECRET, FORM, COOKIE, ASSERTION] {
+        assert!(
+            !stderr.contains(private),
+            "CLI stderr leaked a fixture value"
+        );
+    }
+    let delta = exec(vec!["snapshot".into(), "--base".into(), "unknown".into()]).await;
+    assert!(delta.status.success());
 
     let shot = exec(vec!["screenshot".into(), shot_path.display().to_string()]).await;
     assert!(shot.status.success());
@@ -974,6 +1011,34 @@ async fn headful_compact_cli_drives_real_daemon_session() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("human-in-control"));
 
+    // One authenticated viewer frame, then a clean disconnect. This also
+    // flushes the partial stream interval without an artificial time wait.
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let takeover_url = t_start_text
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("takeover_url="))
+        .unwrap();
+    let mut url = url::Url::parse(takeover_url).unwrap();
+    url.set_scheme("ws").unwrap();
+    url.set_path("/ws");
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "waystream.v1".parse().unwrap());
+    let (mut viewer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(8), viewer.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(frame.is_binary());
+    viewer
+        .send(tokio_tungstenite::tungstenite::Message::Close(None))
+        .await
+        .unwrap();
+    drop(viewer);
+
     let t_end = exec(vec!["takeover".into(), "end".into()]).await;
     assert!(t_end.status.success());
 
@@ -983,5 +1048,57 @@ async fn headful_compact_cli_drives_real_daemon_session() {
         "{}",
         String::from_utf8_lossy(&closed.stderr)
     );
-    let _ = child.kill().await;
+    child.kill().await.unwrap();
+    let lines = lines_task.await.unwrap();
+    for line in &lines {
+        for private in [TOKEN, SENTINEL_SECRET, FORM, COOKIE, ASSERTION] {
+            assert!(
+                !line.contains(private),
+                "daemon stderr leaked a fixture value"
+            );
+        }
+    }
+    assert!(!trace_leak.load(std::sync::atomic::Ordering::Relaxed));
+    let events: Vec<Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+        .collect();
+    for action in [
+        "navigate",
+        "snapshot",
+        "snapshot_delta",
+        "click",
+        "type",
+        "eval",
+        "gpu_init",
+        "waystream_interval",
+        "takeover_session",
+    ] {
+        let event = events
+            .iter()
+            .find(|e| e["action"] == action)
+            .unwrap_or_else(|| panic!("missing {action} receipt"));
+        assert_eq!(event["trace_id"], &TRACE[3..35]);
+        assert_eq!(event["weight"], 1.0);
+        assert!(event["latency_ms"].is_number());
+        if action == "waystream_interval" {
+            let viewer = events
+                .iter()
+                .find(|e| e["action"] == "takeover_session")
+                .unwrap();
+            assert_eq!(event["parent_span_id"], viewer["span_id"]);
+            assert_eq!(event["frames"], 1);
+        } else {
+            assert_eq!(event["parent_span_id"], &TRACE[36..52]);
+        }
+        if action == "gpu_init" {
+            assert!(event["renderer_backend"].is_string());
+            assert!(event["webgl2_status"].is_string());
+            assert!(event["webgpu_status"].is_string());
+        }
+        if action == "snapshot" {
+            assert!(event["snapshot_bytes"].as_u64().unwrap() > 0);
+            assert!(event["dom_nodes"].as_u64().unwrap() > 0);
+        }
+    }
 }
