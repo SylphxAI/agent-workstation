@@ -976,7 +976,26 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
     let mut cycle = None;
     let mut device: Option<crate::wayland::ViewerInput> = None;
     loop {
+        let ack_deadline = outstanding
+            .front()
+            .map(|(_, _, sent): &(u32, _, Instant)| *sent + Duration::from_secs(30));
+        let wait_for_ack_deadline = async {
+            match ack_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            _ = wait_for_ack_deadline => {
+                // The viewer's built-in reconnect starts with fresh credit and
+                // a full keyframe; do not skip a frame on this ordered socket.
+                let error = Err(Error::Timeout("viewer frame acknowledgement".into()));
+                summary.mark("viewer_ack_deadline");
+                summary.complete("terminal_failure", Some("waystream_ack_timeout"), Some("reconnect_viewer"), telemetry::Metrics {
+                    frames: Some(frames), frame_drops: Some(outstanding.len() as u64), ..Default::default()
+                });
+                return error;
+            },
             outcome = &mut feed => {
                 summary.finish(&outcome, telemetry::Metrics { frames: Some(frames), frame_drops: Some(drops), ..Default::default() });
                 return outcome;
@@ -995,6 +1014,7 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
             update = rx.recv() => {
                 let Some(update) = update else { return (&mut feed).await; };
                 size = (update.width, update.height);
+                drops += update.recovery_drops;
                 let mut payload = Vec::with_capacity(update.payload.len() + 4);
                 payload.extend_from_slice(&next.to_le_bytes());
                 payload.extend_from_slice(&update.payload);
@@ -1007,17 +1027,17 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
                         return error;
                     }
                 }
-                outstanding.push_back((next, update.credit));
+                outstanding.push_back((next, update.credit, Instant::now()));
                 next = next.wrapping_add(1);
             },
             message = input.next() => match message {
                 Some(Ok(Message::Binary(ack))) if ack.len() == 4 => {
                     let seq = u32::from_le_bytes(ack.as_ref().try_into().expect("checked size"));
-                    if !outstanding.front().is_some_and(|(first, _)| *first == seq) { return Ok(()); }
+                    if !outstanding.front().is_some_and(|(first, _, _)| *first == seq) { return Err(Error::protocol("unexpected viewer acknowledgement")); }
                     outstanding.pop_front();
                 },
                 Some(Ok(Message::Text(text))) => {
-                    let Ok(event) = serde_json::from_str::<ViewerMessage>(&text) else { return Ok(()); };
+                    let Ok(event) = serde_json::from_str::<ViewerMessage>(&text) else { return Err(Error::protocol("invalid viewer input message")); };
                     let since = match &event {
                         ViewerMessage::Pointer { since, x, y, mask } if *x < size.0 && *y < size.1 && *mask < 512 => *since,
                         ViewerMessage::Key { since, name, .. } if !name.is_empty() && name.len() <= 32 && !name.chars().any(char::is_control) => *since,
