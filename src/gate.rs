@@ -120,6 +120,7 @@ impl ControlGate {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn bind_automation(&self, web: &Arc<Mutex<Web>>) {
         self.automation
             .set(Arc::downgrade(web))
