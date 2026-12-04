@@ -5,16 +5,18 @@
 //! ```text
 //! <dir>/
 //!   user-data/         browser profile (Chromium --user-data-dir or Firefox -profile)
-//!   fingerprint.json   seed and launch-time identity, written once
+//!   fingerprint.json   seed and launch-time settings
 //! ```
 //!
 //! Existing directories in this layout load unchanged: the browser opens the
 //! same `user-data/` (cookies, storage, sessions) and the fingerprint file is
-//! read as-is and never rewritten.
+//! only updated when the caller provides explicit regional overrides.
 
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+#[cfg(target_os = "linux")]
+use crate::fingerprint::RegionalOverrides;
 use crate::fingerprint::{Fingerprint, FingerprintDefaults};
 
 /// A profile directory.
@@ -57,6 +59,18 @@ impl Profile {
     pub fn fingerprint(&self, defaults: &FingerprintDefaults) -> Result<Fingerprint> {
         std::fs::create_dir_all(self.user_data_dir())?;
         Fingerprint::load_or_create(&self.fingerprint_path(), &self.name, defaults)
+    }
+
+    /// Load or create the settings for a launch, applying explicit regional overrides.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn launch_fingerprint(
+        &self,
+        defaults: &FingerprintDefaults,
+        regional: &RegionalOverrides,
+    ) -> Result<Fingerprint> {
+        std::fs::create_dir_all(self.user_data_dir())?;
+        clear_stale_singleton(&self.user_data_dir())?;
+        Fingerprint::load_with_region(&self.fingerprint_path(), &self.name, defaults, regional)
     }
 }
 

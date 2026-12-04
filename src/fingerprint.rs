@@ -2,8 +2,8 @@
 //!
 //! A profile's `fingerprint.json` records the identity a browser presents:
 //! window size, languages, timezone and (optionally) a user agent. It is
-//! created once from a seed derived from the profile name and never rewritten,
-//! so the same profile always looks the same.
+//! created from a seed derived from the profile name. Only caller-specified
+//! regional settings are updated on subsequent launches.
 //!
 //! Only launch-time mechanisms apply it: the display and window size, the
 //! `--accept-lang` flag and locale environment, the `TZ` environment variable
@@ -95,6 +95,16 @@ pub struct FingerprintDefaults {
     pub screen_width: u32,
     /// Display height.
     pub screen_height: u32,
+}
+
+/// Explicit regional launch preferences. Unspecified fields keep their saved
+/// values (or the creation defaults on first use).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionalOverrides {
+    /// IANA timezone, e.g. `Europe/London`.
+    pub timezone: Option<String>,
+    /// BCP 47 language tags, most preferred first.
+    pub languages: Option<Vec<String>>,
 }
 
 impl Default for FingerprintDefaults {
@@ -232,12 +242,21 @@ impl Fingerprint {
     /// Publish atomically (temp file, fsync, rename, directory fsync), mode 0600.
     /// Refuses to replace an existing file: a profile's fingerprint is written once.
     pub fn publish_new(&self, path: &Path) -> Result<()> {
+        self.publish(path, false)
+    }
+
+    fn publish(&self, path: &Path, replace: bool) -> Result<()> {
         let dir = path
             .parent()
             .ok_or_else(|| Error::Profile("fingerprint path has no parent".into()))?;
         std::fs::create_dir_all(dir)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::Profile(e.to_string()))?;
-        let tmp = dir.join(format!(".fingerprint.{}.tmp", std::process::id()));
+        let mut token = [0; 16];
+        getrandom::fill(&mut token).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let tmp = dir.join(format!(
+            ".fingerprint.{:032x}.tmp",
+            u128::from_le_bytes(token)
+        ));
         let result = (|| -> Result<()> {
             use std::io::Write;
             let mut opts = std::fs::OpenOptions::new();
@@ -250,19 +269,23 @@ impl Fingerprint {
             let mut f = opts.open(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
-            // hard_link fails if `path` exists, so a concurrent creator wins cleanly.
-            std::fs::hard_link(&tmp, path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    Error::Profile(format!("{} already exists", path.display()))
-                } else {
-                    e.into()
-                }
-            })?;
+            if replace {
+                std::fs::rename(&tmp, path)?;
+            } else {
+                // A concurrent creator wins without replacing the existing seed.
+                std::fs::hard_link(&tmp, path)?;
+                std::fs::remove_file(&tmp)?;
+            }
             #[cfg(unix)]
             std::fs::File::open(dir)?.sync_all()?;
             Ok(())
         })();
-        let _ = std::fs::remove_file(&tmp);
+        if result.is_err()
+            && let Err(error) = std::fs::remove_file(&tmp)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::telemetry::fault("fingerprint_cleanup", &error.into());
+        }
         result
     }
 
@@ -272,17 +295,51 @@ impl Fingerprint {
         profile: &str,
         defaults: &FingerprintDefaults,
     ) -> Result<Self> {
-        if let Some(fp) = Self::read(path)? {
-            return Ok(fp);
+        Self::load_with_region(path, profile, defaults, &RegionalOverrides::default())
+    }
+
+    /// Load or create the profile settings and atomically persist only explicit
+    /// regional changes. The caller must serialize launches of the same profile.
+    pub(crate) fn load_with_region(
+        path: &Path,
+        profile: &str,
+        defaults: &FingerprintDefaults,
+        regional: &RegionalOverrides,
+    ) -> Result<Self> {
+        let mut fp = if let Some(fp) = Self::read(path)? {
+            fp
+        } else {
+            let mut fp = Self::generate(profile, defaults);
+            fp.apply_region(regional);
+            fp.validate()?;
+            match fp.publish_new(path) {
+                Ok(()) => return Ok(fp),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Self::read(path)?
+                        .ok_or_else(|| Error::Profile(format!("{} vanished", path.display())))?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if fp.apply_region(regional) {
+            fp.validate()?;
+            fp.publish(path, true)?;
         }
-        let fp = Self::generate(profile, defaults);
-        fp.validate()?;
-        match fp.publish_new(path) {
-            Ok(()) => Ok(fp),
-            Err(_) if path.exists() => Self::read(path)?
-                .ok_or_else(|| Error::Profile(format!("{} vanished", path.display()))),
-            Err(e) => Err(e),
+        Ok(fp)
+    }
+
+    fn apply_region(&mut self, regional: &RegionalOverrides) -> bool {
+        fn update<T: Clone + PartialEq>(current: &mut T, specified: Option<&T>) -> bool {
+            match specified {
+                Some(value) if current != value => {
+                    current.clone_from(value);
+                    true
+                }
+                _ => false,
+            }
         }
+        update(&mut self.timezone, regional.timezone.as_ref())
+            | update(&mut self.languages, regional.languages.as_ref())
     }
 }
 
@@ -376,6 +433,58 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn explicit_region_updates_only_regional_fields_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fingerprint.json");
+        let mut original = Fingerprint::generate("work", &Default::default());
+        original
+            .extra
+            .insert("future".into(), serde_json::json!({"x": 1}));
+        original.publish_new(&path).unwrap();
+        let overrides = RegionalOverrides {
+            timezone: Some("Europe/London".into()),
+            languages: Some(vec!["en-GB".into(), "en".into()]),
+        };
+        let updated =
+            Fingerprint::load_with_region(&path, "work", &Default::default(), &overrides).unwrap();
+        let mut expected = original;
+        expected.timezone = "Europe/London".into();
+        expected.languages = vec!["en-GB".into(), "en".into()];
+        assert_eq!(updated, expected);
+        assert_eq!(Fingerprint::read(&path).unwrap().unwrap(), expected);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            Fingerprint::load_or_create(&path, "work", &Default::default()).unwrap(),
+            expected
+        );
+        assert!(
+            Fingerprint::load_with_region(
+                &path,
+                "work",
+                &Default::default(),
+                &RegionalOverrides {
+                    languages: Some(vec![]),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let updated = Fingerprint::load_with_region(
+            &path,
+            "work",
+            &Default::default(),
+            &RegionalOverrides {
+                timezone: Some("UTC".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.timezone, "UTC");
+        assert_eq!(updated.languages, expected.languages);
     }
 
     #[test]

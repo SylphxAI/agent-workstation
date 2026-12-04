@@ -1,6 +1,6 @@
 // Run in the page's main world: an isolated world cannot see page adapters.
 // Never print exceptions, source objects, arguments, or unfiltered results.
-(async function ({op, index, input, confirmed, key, timeout, limit, registry, generation}) {
+(async function ({op, index, input, confirmed, key, timeout, limit, registry, generation, origin}) {
     const markers = ['agent_hidden', 'agent_confirm', 'agent_secret'];
     const marked = (value, marker) => value != null && typeof value === 'object' &&
         Object.hasOwn(value, marker) && value[marker] !== false;
@@ -59,24 +59,35 @@
     const stopped = new Promise(resolve => signal.addEventListener('abort', () => {
         resolve({status: signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled'});
     }, {once: true}));
+    const consumer = owner => {
+        const context = owner.modelContext;
+        const getTools = context?.getTools;
+        const executeTool = context?.executeTool;
+        if (typeof getTools === 'function' && typeof executeTool === 'function') {
+            return {owner, context, getTools, executeTool};
+        }
+    };
     // Native getTools may include same-origin child frames. Never request
-    // other origins, and keep only the top-level source.
-    const local = tool => {
-        const source = 'source' in tool ? tool.source : ('window' in tool ? tool.window : undefined);
-        return (source === globalThis && tool.origin === globalThis.origin) ||
-            (source === undefined && !('origin' in tool)); // local adapter
+    // other origins, and compare the top-level source against the CDP origin,
+    // not the page-overridable globalThis.origin. Older Chromium uses window.
+    const local = (tool, owner) => {
+        const hasSource = 'source' in tool;
+        const hasWindow = 'window' in tool;
+        // Only the legacy navigator adapter may omit provenance altogether.
+        if (!hasSource && !hasWindow && !('origin' in tool)) return owner === navigator;
+        return (hasSource ? tool.source : tool.window) === globalThis && tool.origin === origin;
     };
     const run = async () => {
         if (op === 'list') {
-            const usable = ctx => ctx != null && typeof ctx.getTools === 'function' && typeof ctx.executeTool === 'function';
-            const candidate = navigator.modelContext;
-            const context = usable(candidate) ? candidate : document.modelContext;
-            if (!usable(context)) return {status: 'ok', value: []};
-            // Older browser builds dispatch descriptors by name internally.
-            // Invalidate the discovered set whenever the browser reports a
-            // registry change, rather than allowing a same-name replacement.
+            // Preserve a complete legacy hook. Fall back only on missing
+            // capabilities, never on a refusal, exception, or empty tool set.
+            const selected = consumer(navigator) ?? consumer(document);
+            if (!selected) return {status: 'ok', value: []};
+            const {owner, context, getTools} = selected;
+            // A reported registry change invalidates this discovery, even
+            // if a replacement uses the same name.
             globalThis[registry]?.clear();
-            const binding = {generation, context, tools: [], changed: false, clear: null};
+            const binding = {...selected, generation, tools: [], changed: false, clear: null};
             const changed = () => { binding.changed = true; };
             const clear = () => {
                 context.removeEventListener?.('toolchange', changed);
@@ -87,25 +98,29 @@
             context.addEventListener?.('toolchange', changed);
             addEventListener('pagehide', clear, {once: true});
             Object.defineProperty(globalThis, registry, {value: binding, configurable: true});
-            const tools = (await context.getTools()).filter(tool => local(tool) && !hidden(tool));
+            const tools = (await getTools.call(context)).filter(tool => local(tool, owner) && !hidden(tool));
             signal.throwIfAborted();
             if (binding.changed) return {status: 'stale'};
             binding.tools = tools;
             return {status: 'ok', value: tools.map(describe)};
         }
         const binding = globalThis[registry];
-        if (binding?.generation !== generation || binding.changed) return {status: 'stale'};
-        const {context, tools} = binding;
+        if (binding?.generation !== generation) return {status: 'stale'};
+        const {owner, context, getTools, executeTool, tools} = binding;
+        const currentConsumer = () => !binding.changed && owner.modelContext === context &&
+            context.getTools === getTools && context.executeTool === executeTool;
+        if (!currentConsumer()) return {status: 'stale'};
         // Keep the actual Tool descriptor so the native API rejects a removed
         // or replaced registration even when another tool reuses its name.
         const tool = tools[index];
-        if (!tool || hidden(tool)) return {status: 'not_found'};
+        if (!tool || !local(tool, owner) || hidden(tool)) return {status: 'not_found'};
         // Browser versions differ in the exception for a removed registration.
         // Check presence, but never dispatch a fresh descriptor by name.
-        const current = await context.getTools();
+        const current = await getTools.call(context);
         signal.throwIfAborted();
-        if (!current.some(t => t.name === tool.name && local(t))) return {status: 'not_found'};
-        if (binding.changed) return {status: 'stale'};
+        if (!currentConsumer()) return {status: 'stale'};
+        if (!current.some(t => t.name === tool.name && local(t, owner)) ||
+            !local(tool, owner) || hidden(tool)) return {status: 'not_found'};
         if (secret(tool) || markers.some(marker => hasMarker(input, marker))) return {status: 'refused'};
         if (requiresConfirmation(tool) && confirmed !== true) {
             // No caller-supplied values or keys go back to the approval channel.
@@ -117,7 +132,7 @@
             }};
         }
         signal.throwIfAborted();
-        let result = await context.executeTool(tool, input, {signal});
+        let result = await executeTool.call(context, tool, input, {signal});
         signal.throwIfAborted();
         // Native WebMCP serializes objects to a string; adapters may return
         // the object directly. Unstructured string results remain strings.

@@ -17,8 +17,8 @@ use crate::compositor::{self, Compositor};
 use crate::desktop::DesktopSnapshotStore;
 use crate::desktop::{DesktopFocus, DesktopWindow, SessionDesktopSnapshot};
 use crate::error::{Error, Result};
-use crate::fingerprint::{Fingerprint, FingerprintDefaults};
-use crate::gate::{ControlGate, HandBack, Lease};
+use crate::fingerprint::{Fingerprint, FingerprintDefaults, RegionalOverrides};
+use crate::gate::{ControlGate, HandBack, Holder, Lease};
 #[cfg(target_os = "linux")]
 use crate::platform::{
     DesktopAction, NodeRef, PlatformAdapter,
@@ -32,7 +32,7 @@ use crate::secret::SecretResolver;
 use crate::session_bus::SessionBus;
 #[cfg(target_os = "linux")]
 use crate::takeover::{InputContext, InputContextSource, MAX_EDITABLE_RECTS};
-use crate::takeover::{Takeover, TakeoverConfig, TakeoverStatus};
+use crate::takeover::{Takeover, TakeoverConfig, TakeoverStatus, TakeoverTarget};
 #[cfg(target_os = "linux")]
 use crate::wayland::{self, InputDevice};
 use crate::{
@@ -50,6 +50,8 @@ pub struct SessionConfig {
     pub profile: Profile,
     /// Values for a fingerprint created on first use of the profile.
     pub fingerprint_defaults: FingerprintDefaults,
+    /// Explicit launch preferences applied and saved even for an existing profile.
+    pub regional: RegionalOverrides,
     /// Browser binary and flags.
     pub browser: BrowserConfig,
     /// Egress proxy.
@@ -70,6 +72,7 @@ impl SessionConfig {
         Self {
             profile,
             fingerprint_defaults: FingerprintDefaults::default(),
+            regional: RegionalOverrides::default(),
             browser,
             proxy: None,
             runtime_dir: runtime_dir.into(),
@@ -118,7 +121,7 @@ impl Viewer {
 pub struct DesktopSession {
     gate: Arc<ControlGate>,
     fingerprint: Fingerprint,
-    web: Mutex<Web>,
+    web: Arc<Mutex<Web>>,
     viewer: std::sync::Mutex<Option<Viewer>>,
     viewer_lifecycle: Mutex<()>,
     #[cfg(target_os = "linux")]
@@ -145,7 +148,9 @@ impl DesktopSession {
     /// later step fails.
     #[cfg(target_os = "linux")]
     pub async fn start(config: SessionConfig) -> Result<Self> {
-        let fingerprint = config.profile.fingerprint(&config.fingerprint_defaults)?;
+        let fingerprint = config
+            .profile
+            .launch_fingerprint(&config.fingerprint_defaults, &config.regional)?;
         fingerprint.validate()?;
         let mut scope_bytes = [0u8; 16];
         getrandom::fill(&mut scope_bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -270,10 +275,12 @@ impl DesktopSession {
                 }
             });
         }
+        let web = Arc::new(Mutex::new(web));
+        gate.bind_automation(&web);
         let session = Self {
             gate,
             fingerprint,
-            web: Mutex::new(web),
+            web,
             viewer: std::sync::Mutex::default(),
             viewer_lifecycle: Mutex::new(()),
             browser_exited,
@@ -306,6 +313,19 @@ impl DesktopSession {
     /// The control gate (for consumers that surface takeover state).
     pub fn gate(&self) -> &Arc<ControlGate> {
         &self.gate
+    }
+
+    /// Hand this desktop to a person after draining automated operations.
+    /// A clean tab is navigated directly and remains open after hand-back.
+    /// The agent can resume the session without restarting the browser.
+    pub async fn take_human_control(
+        &self,
+        principal: Option<String>,
+        target: TakeoverTarget,
+    ) -> Result<Holder> {
+        self.gate
+            .take_with(principal, target.url()?, || Some(()))
+            .await
     }
 
     /// Capture the current human handoff for a trusted session supervisor.
@@ -642,6 +662,7 @@ impl<'a> Agent<'a> {
         self.session.check(&self.principal)?;
         let mut guard = self.session.web.lock().await;
         self.session.check(&self.principal)?;
+        guard.resume_after_human().await?;
         guard.heal_cdp().await;
         // The lease, a person, or close may have changed while this call waited.
         self.session.check(&self.principal)?;
@@ -709,9 +730,10 @@ impl<'a> Agent<'a> {
         let mut control = self.session.gate.subscribe();
         self.session.check(&self.principal)?;
         let operation = async {
-            let endpoint = self.web().await?.cdp_endpoint().to_owned();
+            let web = self.web().await?;
+            let endpoint = web.cdp_endpoint();
             crate::browser::in_context_fetch::fetch(
-                &endpoint,
+                endpoint,
                 url,
                 bootstrap_origin,
                 allowed_hosts,

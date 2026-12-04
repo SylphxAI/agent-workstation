@@ -345,7 +345,7 @@ async fn takeover_uses_one_local_cursor_and_keeps_pixel_mapping() {
     .await;
 
     let gate = ControlGate::new();
-    let agent_workstation::Holder::Human { since, .. } = gate.take(None) else {
+    let agent_workstation::Holder::Human { since, .. } = gate.take(None).await.unwrap() else {
         panic!("human control required")
     };
     let since = since.to_rfc3339();

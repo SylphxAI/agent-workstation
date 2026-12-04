@@ -185,6 +185,7 @@ mod tests {
                 webauthn_proxy_active: Default::default(),
                 webmcp_registry: String::new(),
                 webmcp_discovery: None,
+                webmcp_worker: None,
             },
             server,
         )
