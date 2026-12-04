@@ -196,7 +196,13 @@ impl DesktopSession {
                 }
             }
         };
-        let session_bus = SessionBus::start(compositor.runtime_dir(), &env).await.ok();
+        let session_bus = match SessionBus::start(compositor.runtime_dir(), &env).await {
+            Ok(bus) => Some(bus),
+            Err(e) => {
+                crate::telemetry::fault("session_bus_start", &e);
+                None
+            }
+        };
         let accessibility = LinuxPlatformAdapter::for_session(
             session_bus.as_ref().map(|bus| bus.socket().to_path_buf()),
             format!("ax-{scope}"),
@@ -534,11 +540,13 @@ struct TakeoverInput {
 #[cfg(target_os = "linux")]
 impl TakeoverInput {
     async fn focused_window(&self) -> Option<DesktopWindow> {
-        compositor::list_windows(&self.ipc)
-            .await
-            .ok()?
-            .into_iter()
-            .find(|window| window.focused)
+        match compositor::list_windows(&self.ipc).await {
+            Ok(windows) => windows.into_iter().find(|window| window.focused),
+            Err(e) => {
+                crate::telemetry::fault("compositor_window_query", &e);
+                None
+            }
+        }
     }
 
     async fn read(&self) -> Option<InputContext> {
@@ -632,7 +640,9 @@ impl<'a> Agent<'a> {
 
     async fn web(&self) -> Result<tokio::sync::MutexGuard<'a, Web>> {
         self.session.check(&self.principal)?;
-        let guard = self.session.web.lock().await;
+        let mut guard = self.session.web.lock().await;
+        self.session.check(&self.principal)?;
+        guard.heal_cdp().await;
         // The lease, a person, or close may have changed while this call waited.
         self.session.check(&self.principal)?;
         Ok(guard)
@@ -1145,7 +1155,10 @@ impl<'a> Agent<'a> {
     /// The caller must establish the intended application's focus first;
     /// completing a preceding [`Agent::key`] does not acknowledge a UI change.
     pub async fn type_text(&self, text: &str) -> Result<()> {
-        self.input(vec![Input::Text(text.to_string())]).await
+        let event = crate::telemetry::Event::new("type");
+        let result = self.input(vec![Input::Text(text.to_string())]).await;
+        event.finish(&result, Default::default());
+        result
     }
 
     /// Scroll at desktop coordinates by notches.

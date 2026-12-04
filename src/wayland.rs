@@ -278,6 +278,10 @@ impl Client {
     fn connect(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket)
             .map_err(|e| Error::Process(format!("cannot reach the compositor: {e}")))?;
+        Self::from_stream(stream)
+    }
+
+    fn from_stream(stream: UnixStream) -> Result<Self> {
         let conn = Connection::from_socket(stream)
             .map_err(|e| Error::Protocol(format!("wayland: {e}")))?;
         let (globals, queue) = registry_queue_init::<State>(&conn)
@@ -329,15 +333,37 @@ struct CaptureStorage {
 
 impl DamageCapture {
     pub(crate) async fn open(socket: std::path::PathBuf) -> Result<Self> {
-        let (c, shm, output, manager) = tokio::task::spawn_blocking(move || {
-            let c = Client::connect(&socket)?;
+        let stream = tokio::time::timeout(FRAME_TIMEOUT, tokio::net::UnixStream::connect(socket))
+            .await
+            .map_err(|_| Error::Timeout("screencopy connect".into()))??
+            .into_std()?;
+        // Registry initialization in the client library does a synchronous
+        // roundtrip. Closing a duplicate on deadline or cancellation unblocks
+        // that worker even if the compositor accepted but never answers.
+        struct AbortRegistry(Option<UnixStream>);
+        impl Drop for AbortRegistry {
+            fn drop(&mut self) {
+                if let Some(stream) = self.0.take()
+                    && let Err(e) = stream.shutdown(std::net::Shutdown::Both)
+                    && e.kind() != std::io::ErrorKind::NotConnected
+                {
+                    crate::telemetry::fault("wayland_registry_shutdown", &e.into());
+                }
+            }
+        }
+        let mut abort = AbortRegistry(Some(stream.try_clone()?));
+        let worker = tokio::task::spawn_blocking(move || {
+            let c = Client::from_stream(stream)?;
             let shm = c.bind(1..=1)?;
             let output = c.bind(1..=4)?;
             let manager = c.bind(3..=3)?;
             Ok::<_, Error>((c, shm, output, manager))
-        })
-        .await
-        .map_err(|e| Error::Process(format!("capture connection: {e}")))??;
+        });
+        let (c, shm, output, manager) = tokio::time::timeout(FRAME_TIMEOUT, worker)
+            .await
+            .map_err(|_| Error::Timeout("screencopy registry".into()))?
+            .map_err(|e| Error::Process(format!("capture connection: {e}")))??;
+        abort.0 = None;
         let fd = readiness(&c.conn)?;
         Ok(Self {
             c,
@@ -369,6 +395,23 @@ impl DamageCapture {
         &mut self,
         pixels: &mut Vec<u8>,
     ) -> Result<(usize, usize, Vec<crate::waystream::Damage>)> {
+        // copy_with_damage can validly wait forever on a static desktop. A
+        // periodic unconditional probe distinguishes idle from a dead capture.
+        match self.capture(pixels, false).await? {
+            Some(frame) => Ok(frame),
+            None => self
+                .capture(pixels, true)
+                .await?
+                .ok_or_else(|| Error::Timeout("screencopy probe".into())),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn capture(
+        &mut self,
+        pixels: &mut Vec<u8>,
+        probe: bool,
+    ) -> Result<Option<(usize, usize, Vec<crate::waystream::Damage>)>> {
         let q = self.c.queue.handle();
         // Cursor is rendered by the viewer, not baked into captured pixels.
         let frame = self.manager.capture_output(0, &self.output, &q, ());
@@ -423,7 +466,7 @@ impl DamageCapture {
             }
         }
         let storage = self.storage.as_ref().expect("allocated capture");
-        if new_buffer {
+        if new_buffer || probe {
             frame.copy(&storage.buffer);
         } else {
             frame.copy_with_damage(&storage.buffer);
@@ -432,16 +475,21 @@ impl DamageCapture {
             .conn
             .flush()
             .map_err(|e| Error::Protocol(format!("screencopy flush: {e}")))?;
-        if new_buffer {
-            tokio::time::timeout(FRAME_TIMEOUT, self.wait_until(|s| s.outcome.is_some()))
-                .await
-                .map_err(|_| Error::Timeout("initial screencopy".into()))??;
+        let deadline = if new_buffer || probe {
+            FRAME_TIMEOUT
         } else {
-            self.wait_until(|s| s.outcome.is_some()).await?;
-        }
+            Duration::from_secs(30)
+        };
+        let captured =
+            tokio::time::timeout(deadline, self.wait_until(|s| s.outcome.is_some())).await;
         frame.destroy();
+        match captured {
+            Ok(result) => result?,
+            Err(_) if !new_buffer && !probe => return Ok(None),
+            Err(_) => return Err(Error::Timeout("screencopy frame".into())),
+        }
         let mut damage = std::mem::take(&mut self.c.state.damage);
-        if new_buffer {
+        if new_buffer || probe {
             damage.push(crate::waystream::Damage {
                 x: 0,
                 y: 0,
@@ -465,7 +513,7 @@ impl DamageCapture {
                 rect.y = (height as usize).saturating_sub(rect.y.saturating_add(rect.height));
             }
         }
-        Ok((width as usize, height as usize, damage))
+        Ok(Some((width as usize, height as usize, damage)))
     }
 }
 

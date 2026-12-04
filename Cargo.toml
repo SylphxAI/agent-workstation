@@ -36,6 +36,7 @@ tracing = "0.1"
 url = "2"
 png = "0.18"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 
 [build-dependencies]
 cc = "1"

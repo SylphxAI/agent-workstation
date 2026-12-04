@@ -56,6 +56,10 @@ pub struct ClientArgs {
     #[arg(long, env = "AGENT_WORKSTATION_TOKEN", global = true)]
     pub token: Option<String>,
 
+    /// Parent W3C trace context for the daemon control plane only.
+    #[arg(long, env = "AGENT_TRACEPARENT", global = true, hide_env_values = true)]
+    pub traceparent: Option<String>,
+
     /// Explicit session id to target (overrides saved session file).
     #[arg(long, env = "AGENT_WORKSTATION_SESSION", global = true)]
     pub session: Option<String>,

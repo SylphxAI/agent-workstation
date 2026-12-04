@@ -39,6 +39,7 @@ jobs:
         if: steps.check.outputs.publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          AGENT_WORKSTATION_RELEASE_SHA: ${{ github.sha }}
         run: cargo publish --locked
       - name: Tag
         if: steps.check.outputs.publish == 'true'

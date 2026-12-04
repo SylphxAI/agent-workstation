@@ -238,12 +238,13 @@ impl Capture {
                         .is_some_and(|n| n.open.contains(backend))
             })
         });
-        Ok(render(
-            &trees,
-            &owners,
-            &mut self.ordinal,
-            &mut self.next_ref,
-        ))
+        let mut outline = render(&trees, &owners, &mut self.ordinal, &mut self.next_ref);
+        outline.dom_nodes = dom
+            .values()
+            .flat_map(|d| d.values())
+            .map(|n| n.open.len() + n.closed.len())
+            .sum();
+        Ok(outline)
     }
 }
 
@@ -400,6 +401,7 @@ struct Outline {
     lines: Vec<Line>,
     refs: HashMap<String, NodeRef>,
     modal: Option<LineKey>,
+    dom_nodes: usize,
 }
 
 fn render(
@@ -549,22 +551,45 @@ impl Web {
     /// Capture the active tab, including visible nested frame targets and
     /// interactive controls in open shadow roots. The newest capture owns refs.
     pub async fn snapshot(&mut self) -> Result<Snapshot> {
-        let (snapshot, outline) = self.capture_snapshot().await?;
-        self.capture
-            .history
-            .full(snapshot.id.clone(), outline.lines, outline.modal);
-        Ok(snapshot)
+        let event = super::Event::new("snapshot");
+        let mut metrics = super::Metrics::default();
+        let result = self.capture_snapshot().await.map(|(snapshot, outline)| {
+            metrics.snapshot_bytes = Some(snapshot.text.len());
+            metrics.dom_nodes = Some(outline.dom_nodes);
+            self.capture
+                .history
+                .full(snapshot.id.clone(), outline.lines, outline.modal);
+            snapshot
+        });
+        self.finish_action(event, &result, metrics).await;
+        result
     }
 
     /// Capture an ordered edit relative to a caller's last snapshot. On an
     /// unknown base, return a full reset. The caller retains the full document
     /// beneath transient modal views, but only refs in the current view work.
     pub async fn snapshot_delta(&mut self, base: &str) -> Result<SnapshotDelta> {
-        let (snapshot, outline) = self.capture_snapshot().await?;
-        Ok(self
-            .capture
-            .history
-            .delta(base, snapshot, self.snapshots, outline.lines, outline.modal))
+        let event = super::Event::new("snapshot_delta");
+        let mut metrics = super::Metrics::default();
+        let result = self.capture_snapshot().await.map(|(snapshot, outline)| {
+            metrics.dom_nodes = Some(outline.dom_nodes);
+            let delta = self.capture.history.delta(
+                base,
+                snapshot,
+                self.snapshots,
+                outline.lines,
+                outline.modal,
+            );
+            metrics.snapshot_bytes = Some(match &delta {
+                SnapshotDelta::Full(snapshot) => snapshot.text.len(),
+                SnapshotDelta::Edit { splice, .. } => {
+                    splice.iter().map(|(_, _, text)| text.len()).sum()
+                }
+            });
+            delta
+        });
+        self.finish_action(event, &result, metrics).await;
+        result
     }
 
     async fn capture_snapshot(&mut self) -> Result<(Snapshot, Outline)> {

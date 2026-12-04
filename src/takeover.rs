@@ -44,6 +44,7 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::gate::{ControlGate, Holder};
+use crate::telemetry::{self, Traceparent};
 
 /// Longest hand-back note accepted, in characters.
 pub const MAX_NOTE_CHARS: usize = 2000;
@@ -226,6 +227,7 @@ impl Public {
 
 struct Shared {
     token: String,
+    parent: Option<Traceparent>,
     cookie: String,
     public: std::sync::RwLock<Public>,
     browser_exited: Arc<std::sync::atomic::AtomicBool>,
@@ -309,6 +311,7 @@ impl Takeover {
         let (stop, mut stop_rx) = watch::channel(false);
         let shared = Arc::new(Shared {
             token,
+            parent: Traceparent::current(),
             cookie: format!("awt{}", &random_token()?[..8]),
             public: std::sync::RwLock::new(Public::new(base)?),
             browser_exited,
@@ -340,13 +343,17 @@ impl Takeover {
             .with_state(shared.clone());
         let task = listener.map(|listener| {
             let app = app.clone();
+            let parent = shared.parent;
             tokio::spawn(async move {
                 let shutdown = async move { stopped(&mut stop_rx).await };
                 if let Err(e) = axum::serve(listener, app)
                     .with_graceful_shutdown(shutdown)
                     .await
                 {
-                    tracing::warn!(error = %e, "takeover server stopped");
+                    Traceparent::scope(parent, async {
+                        telemetry::fault("takeover_server", &e.into());
+                    })
+                    .await;
                 }
             })
         });
@@ -901,19 +908,25 @@ async fn ws(State(s): State<Arc<Shared>>, up: WebSocketUpgrade) -> Response {
     up.protocols(["waystream.v1"])
         .max_message_size(1024)
         .max_frame_size(1024)
-        .on_upgrade(move |socket| bridge(socket, s))
+        .on_upgrade(move |socket| Traceparent::scope(s.parent, bridge(socket, s)))
 }
 
 #[cfg(target_os = "linux")]
 async fn bridge(socket: WebSocket, s: Arc<Shared>) {
     let mut stop = s.stop.clone();
-    tokio::select! {
-        biased;
-        _ = stopped(&mut stop) => {},
-        result = bridge_until_disconnected(socket, &s) => {
-            if let Err(e) = result { tracing::warn!(error = %e, "desktop stream closed"); }
+    let mut event = telemetry::Event::new("takeover_session");
+    let result = Traceparent::scope(event.context().or(s.parent), async {
+        tokio::select! {
+            biased;
+            _ = stopped(&mut stop) => Ok(()),
+            result = bridge_until_disconnected(socket, &s) => result,
         }
+    })
+    .await;
+    if result.is_err() {
+        event.mark("stream_closed_with_error");
     }
+    event.finish(&result, telemetry::Metrics::default());
 }
 
 #[cfg(target_os = "linux")]
@@ -948,6 +961,12 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
     let (updates, mut rx) = mpsc::channel::<Update>(WINDOW);
     let credits = Arc::new(Semaphore::new(WINDOW));
     let feed = produce(s.wayland.clone(), credits, updates);
+    let interval = std::time::Duration::from_secs(30);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut summary = telemetry::Event::new("waystream_interval");
+    let mut frames = 0u64;
+    let mut drops = 0u64;
     tokio::pin!(feed);
     let (mut output, mut input) = socket.split();
     let mut outstanding = VecDeque::new();
@@ -957,8 +976,36 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
     let mut cycle = None;
     let mut device: Option<crate::wayland::ViewerInput> = None;
     loop {
+        let ack_deadline = outstanding
+            .front()
+            .map(|(_, _, sent): &(u32, _, Instant)| *sent + Duration::from_secs(30));
+        let wait_for_ack_deadline = async {
+            match ack_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
-            outcome = &mut feed => return outcome,
+            _ = wait_for_ack_deadline => {
+                // The viewer's built-in reconnect starts with fresh credit and
+                // a full keyframe; do not skip a frame on this ordered socket.
+                let error = Err(Error::Timeout("viewer frame acknowledgement".into()));
+                summary.mark("viewer_ack_deadline");
+                summary.complete("terminal_failure", Some("waystream_ack_timeout"), Some("reconnect_viewer"), telemetry::Metrics {
+                    frames: Some(frames), frame_drops: Some(outstanding.len() as u64), ..Default::default()
+                });
+                return error;
+            },
+            outcome = &mut feed => {
+                summary.finish(&outcome, telemetry::Metrics { frames: Some(frames), frame_drops: Some(drops), ..Default::default() });
+                return outcome;
+            },
+            _ = tick.tick() => {
+                summary.complete("ok", None, None, telemetry::Metrics { frames: Some(frames), frame_drops: Some(drops), ..Default::default() });
+                summary = telemetry::Event::new("waystream_interval");
+                frames = 0;
+                drops = 0;
+            },
             changed = holder.changed() => {
                 if changed.is_err() { return Ok(()); }
                 let same = matches!(*holder.borrow_and_update(), Holder::Human { since, .. } if Some(since) == cycle);
@@ -967,21 +1014,30 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
             update = rx.recv() => {
                 let Some(update) = update else { return (&mut feed).await; };
                 size = (update.width, update.height);
+                drops += update.recovery_drops;
                 let mut payload = Vec::with_capacity(update.payload.len() + 4);
                 payload.extend_from_slice(&next.to_le_bytes());
                 payload.extend_from_slice(&update.payload);
-                if output.send(Message::Binary(payload.into())).await.is_err() { return Ok(()); }
-                outstanding.push_back((next, update.credit));
+                match tokio::time::timeout(std::time::Duration::from_secs(10), output.send(Message::Binary(payload.into()))).await {
+                    Ok(Ok(())) => frames += 1,
+                    Ok(Err(_)) | Err(_) => {
+                        drops += 1;
+                        let error = Err(Error::Process("viewer frame send failed".into()));
+                        summary.finish(&error, telemetry::Metrics { frames: Some(frames), frame_drops: Some(drops), ..Default::default() });
+                        return error;
+                    }
+                }
+                outstanding.push_back((next, update.credit, Instant::now()));
                 next = next.wrapping_add(1);
             },
             message = input.next() => match message {
                 Some(Ok(Message::Binary(ack))) if ack.len() == 4 => {
                     let seq = u32::from_le_bytes(ack.as_ref().try_into().expect("checked size"));
-                    if !outstanding.front().is_some_and(|(first, _)| *first == seq) { return Ok(()); }
+                    if !outstanding.front().is_some_and(|(first, _, _)| *first == seq) { return Err(Error::protocol("unexpected viewer acknowledgement")); }
                     outstanding.pop_front();
                 },
                 Some(Ok(Message::Text(text))) => {
-                    let Ok(event) = serde_json::from_str::<ViewerMessage>(&text) else { return Ok(()); };
+                    let Ok(event) = serde_json::from_str::<ViewerMessage>(&text) else { return Err(Error::protocol("invalid viewer input message")); };
                     let since = match &event {
                         ViewerMessage::Pointer { since, x, y, mask } if *x < size.0 && *y < size.1 && *mask < 512 => *since,
                         ViewerMessage::Key { since, name, .. } if !name.is_empty() && name.len() <= 32 && !name.chars().any(char::is_control) => *since,
@@ -1010,11 +1066,22 @@ async fn bridge_until_disconnected(socket: WebSocket, s: &Shared) -> Result<()> 
                             ViewerMessage::Reset { .. } => Ok(()),
                         })
                     };
-                    if commit.is_ok() { s.note_input_activity(); }
-                    else { device = None; }
+                    match commit {
+                        Ok(()) => s.note_input_activity(),
+                        Err(error) => {
+                            if !matches!(error, Error::HumanInControl { .. } | Error::Refused(_)) {
+                                telemetry::fault("wayland_viewer_input", &error);
+                            }
+                            device = None;
+                        }
+                    }
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
-                _ => return Ok(()),
+                Some(Err(_)) => return Err(Error::protocol("viewer socket read failed")),
+                _ => {
+                    summary.complete("ok", None, None, telemetry::Metrics { frames: Some(frames), frame_drops: Some(drops), ..Default::default() });
+                    return Ok(());
+                },
             }
         }
     }
