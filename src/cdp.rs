@@ -52,7 +52,7 @@ pub(crate) enum Disruption {
 /// One CDP connection.
 pub struct Cdp {
     endpoint: String,
-    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ws: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     next_id: u64,
     session_id: Option<String>,
     events: VecDeque<Value>,
@@ -94,8 +94,15 @@ impl Cdp {
         .await
         .map_err(|_| Error::Timeout("CDP connect".into()))?
         .map_err(|e| Error::protocol(format!("CDP connect: {e}")))?;
-        Ok(Self {
-            endpoint: endpoint.to_owned(),
+        Ok(Self::with_socket(endpoint.to_owned(), Some(ws)))
+    }
+
+    fn with_socket(
+        endpoint: String,
+        ws: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    ) -> Self {
+        Self {
+            endpoint,
             ws,
             next_id: 0,
             session_id: None,
@@ -105,16 +112,43 @@ impl Cdp {
             iframe_sessions: HashMap::new(),
             disruption: None,
             dropped_events: 0,
-        })
+        }
     }
 
     pub(crate) fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
+    pub(crate) fn is_connected(&self) -> bool {
+        self.ws.is_some()
+    }
+
+    /// Disable all automation target sessions, including child frames, and
+    /// then close the browser connection. No renderer command is required.
+    pub(crate) async fn disconnect(&mut self) {
+        // On cancellation the old socket is still dropped and self is reconnectable.
+        let offline = Self::with_socket(self.endpoint.clone(), None);
+        let mut connection = std::mem::replace(self, offline);
+        let sessions: Vec<_> = connection.sessions.values().cloned().collect();
+        for session in sessions {
+            if let Err(error) = connection
+                .call_in(
+                    None,
+                    "Target.detachFromTarget",
+                    json!({"sessionId": session}),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                crate::telemetry::fault("cdp_detach_for_handoff", &error);
+                break; // The connection's closure removes any remaining sessions.
+            }
+        }
+    }
+
     /// Whether the socket is still usable.
     pub fn is_healthy(&self) -> bool {
-        self.disruption != Some(Disruption::Socket)
+        self.is_connected() && self.disruption != Some(Disruption::Socket)
     }
 
     pub(crate) fn disruption(&self) -> Option<Disruption> {
@@ -330,7 +364,10 @@ impl Cdp {
         }
         let sending = tokio::time::timeout(
             CALL_TIMEOUT,
-            self.ws.send(Message::Text(msg.to_string().into())),
+            self.ws
+                .as_mut()
+                .ok_or(Error::Closed)?
+                .send(Message::Text(msg.to_string().into())),
         )
         .await;
         let sending = match sending {
@@ -596,7 +633,7 @@ impl Cdp {
 
     async fn read_text(&mut self) -> Result<tokio_tungstenite::tungstenite::Utf8Bytes> {
         loop {
-            match self.ws.next().await {
+            match self.ws.as_mut().ok_or(Error::Closed)?.next().await {
                 Some(Ok(Message::Text(t))) => return Ok(t),
                 Some(Ok(Message::Close(_))) | None => {
                     self.disruption = Some(Disruption::Socket);

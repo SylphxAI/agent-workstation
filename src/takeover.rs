@@ -83,6 +83,44 @@ impl std::fmt::Debug for TakeoverConfig {
     }
 }
 
+/// Which page the person receives when taking control.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TakeoverTarget {
+    /// Keep the browser's current desktop and tabs unchanged.
+    #[default]
+    Current,
+    /// Navigate a new tab directly, with no inherited tab DOM, history or
+    /// prior input. Uses the same profile: cookies and origin storage are shared.
+    CleanTab {
+        /// An HTTP(S) URL without embedded credentials, or about:blank.
+        url: String,
+    },
+}
+
+impl TakeoverTarget {
+    pub(crate) fn url(&self) -> Result<Option<&str>> {
+        let Self::CleanTab { url } = self else {
+            return Ok(None);
+        };
+        if url == "about:blank" {
+            return Ok(Some(url));
+        }
+        let parsed =
+            Url::parse(url).map_err(|_| Error::InvalidInput("invalid clean-tab URL".into()))?;
+        if matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+        {
+            return Ok(Some(url));
+        }
+        Err(Error::InvalidInput(
+            "clean-tab URL must be HTTP(S) without credentials, or about:blank".into(),
+        ))
+    }
+}
+
 /// Current human-takeover status of a session.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TakeoverStatus {
@@ -611,11 +649,23 @@ async fn state(State(s): State<Arc<Shared>>) -> Json<serde_json::Value> {
 }
 
 async fn take(State(s): State<Arc<Shared>>) -> Response {
-    let _control = s.control.lock().unwrap_or_else(|p| p.into_inner());
-    if s.is_stopped() {
-        return StatusCode::GONE.into_response();
+    let result = s
+        .gate
+        .take_with(None, None, || {
+            let control = s.control.lock().unwrap_or_else(|p| p.into_inner());
+            (!s.is_stopped()).then_some(control)
+        })
+        .await;
+    if let Err(error) = result {
+        return match error {
+            Error::Closed => StatusCode::GONE,
+            error => {
+                telemetry::fault("takeover_prepare", &error);
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+        .into_response();
     }
-    s.gate.take(None);
     s.note_input_activity();
     Json(snapshot(&s).0).into_response()
 }
@@ -1249,8 +1299,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let take = || {
-            let Holder::Human { since, .. } = gate.take(None) else {
+        let take = || async {
+            let Holder::Human { since, .. } = gate.take(None).await.unwrap() else {
                 panic!("not human")
             };
             url::form_urlencoded::Serializer::new(String::new())
@@ -1267,7 +1317,7 @@ mod tests {
                 .unwrap();
             t.router().oneshot(req)
         };
-        let cycle = take();
+        let cycle = take().await;
         let req = |method, cycle: &str, body| {
             call(method, cycle, "https://desk.example", "test-token", body)
         };
@@ -1294,7 +1344,7 @@ mod tests {
             req("POST", &cycle, b"text").await.unwrap().status(),
             StatusCode::CONFLICT
         );
-        let current = take();
+        let current = take().await;
         assert_ne!(cycle, current);
         assert_eq!(
             req("GET", &cycle, b"").await.unwrap().status(),

@@ -285,7 +285,7 @@ async fn one_desktop_web_and_desktop_ops_share_state_and_profile_persists() {
     s.click_at(640.0, 400.0, Button::Left).await.unwrap();
 
     // Human control suspends every agent call and resumes on release.
-    desk.gate().take(Some("tester".into()));
+    desk.gate().take(Some("tester".into())).await.unwrap();
     for err in [
         s.navigate(&url).await.unwrap_err(),
         s.screenshot().await.unwrap_err(),
@@ -723,7 +723,7 @@ async fn native_gtk_dialog_uses_session_refs_for_focus_text_and_click() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    desk.gate().take(None);
+    desk.gate().take(None).await.unwrap();
     assert!(matches!(
         agent.desktop_snapshot().await,
         Err(Error::HumanInControl { .. })

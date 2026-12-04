@@ -74,9 +74,14 @@ over the whole desktop.
   - If the browser exits, the takeover page reports it without releasing
     control or restarting automatically, showing holder-specific guidance to
     resume with the existing profile.
+- **Exclusive human input.** Takeover drains admitted automation and detaches
+  its DevTools sessions before handing over input. Hand-back reattaches on the
+  next agent operation. Use `takeover start --clean-tab URL` for a new tab with
+  no prior page interaction; profile cookies and origin storage are shared.
 - **No spoofing scripts.** A profile's `fingerprint.json` seed is applied at
   launch only (desktop size, languages, timezone, and an optional seed flag
-  for browser builds that take one).
+  for browser builds that take one). Set `SessionConfig::regional` to update
+  a profile's saved timezone or languages without changing its seed or size.
 - **Caller-owned everything.** Profile directory, proxy URL (credentials are
   handled by a loopback relay, never put on a command line), secrets,
   runtime directory, principals. No global state; HTTP only in the takeover
@@ -379,7 +384,7 @@ sudo apt-get install sway chromium dbus at-spi2-core
 
 ```text
 <dir>/user-data/        browser profile (cookies, storage, sessions)
-<dir>/fingerprint.json  seed and launch-time identity, written once, read as-is
+<dir>/fingerprint.json  stable seed/geometry and saved regional launch settings
 ```
 
 ## Releases

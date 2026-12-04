@@ -15,11 +15,13 @@
 //! It also records where the desktop pointer is, whichever side moved it
 //! last.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
+
+use crate::browser::Web;
 
 use crate::error::{Error, Result};
 
@@ -73,6 +75,8 @@ pub struct ControlGate {
     idle_timeout: Option<Duration>,
     pointer: std::sync::Mutex<Option<(f64, f64)>>,
     hand_backs: std::sync::atomic::AtomicU64,
+    transition: Mutex<()>,
+    automation: OnceLock<Weak<Mutex<Web>>>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +86,7 @@ struct State {
     cycle: Option<Arc<()>>,
     last_hand_back: Option<HandBack>,
     closed: bool,
+    preparing: bool,
 }
 
 /// Allocation identities distinguish sessions, leases and takeover cycles.
@@ -110,7 +115,16 @@ impl ControlGate {
             idle_timeout,
             pointer: std::sync::Mutex::new(None),
             hand_backs: std::sync::atomic::AtomicU64::new(0),
+            transition: Mutex::new(()),
+            automation: OnceLock::new(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_automation(&self, web: &Arc<Mutex<Web>>) {
+        self.automation
+            .set(Arc::downgrade(web))
+            .expect("bind automation once");
     }
 
     /// Configured human idle expiry; None means explicit hand-back only.
@@ -207,6 +221,9 @@ impl ControlGate {
         if s.closed {
             return Err(Error::Closed);
         }
+        if s.preparing {
+            return Err(Error::Refused("human takeover is being prepared".into()));
+        }
         match &*self.holder.borrow() {
             Holder::Agent => Ok(()),
             Holder::Human { since, .. } => Err(Error::HumanInControl { since: *since }),
@@ -251,14 +268,69 @@ impl ControlGate {
         Ok(result)
     }
 
-    /// A person takes control. Repeated takes extend the same active cycle.
-    pub fn take(&self, principal: Option<String>) -> Holder {
+    /// Drain admitted automation and detach its DevTools sessions before a
+    /// person can send input. Repeated takes extend the same active cycle.
+    pub async fn take(&self, principal: Option<String>) -> Result<Holder> {
+        self.take_with(principal, None, || Some(())).await
+    }
+
+    pub(crate) async fn take_with<T>(
+        &self,
+        principal: Option<String>,
+        clean_url: Option<&str>,
+        authorize: impl Fn() -> Option<T>,
+    ) -> Result<Holder> {
+        let _transition = self.transition.lock().await;
+        let _prepared = {
+            let _admitted = authorize().ok_or(Error::Closed)?;
+            let mut s = self.state.lock().expect("state lock");
+            if s.closed {
+                return Err(Error::Closed);
+            }
+            self.expire_idle(&mut s, Utc::now());
+            if matches!(*self.holder.borrow(), Holder::Human { .. }) {
+                if clean_url.is_some() {
+                    return Err(Error::Refused(
+                        "cannot switch tabs during human control".into(),
+                    ));
+                }
+                return Ok(self.grant(&mut s, principal));
+            }
+            s.preparing = true;
+            // Cancel gate-aware in-flight work before draining the web mutex.
+            self.holder.send_modify(|_| {});
+            Preparing(self)
+        };
+        if let Some(web) = self.automation.get().and_then(Weak::upgrade) {
+            let mut web = web.lock().await;
+            if self.is_closed() || authorize().is_none() {
+                return Err(Error::Closed);
+            }
+            web.suspend_for_human().await;
+            if let Some(url) = clean_url {
+                web.clean_human_tab(url).await?;
+            }
+        } else if clean_url.is_some() {
+            return Err(Error::Unsupported(
+                "no browser attached to this gate".into(),
+            ));
+        }
+        let _admitted = authorize().ok_or(Error::Closed)?;
         let mut s = self.state.lock().expect("state lock");
         if s.closed {
-            return self.holder.borrow().clone();
+            return Err(Error::Closed);
         }
+        if !s.preparing {
+            return Err(Error::Refused(
+                "takeover was cancelled before control changed".into(),
+            ));
+        }
+        Ok(self.grant(&mut s, principal))
+    }
+
+    fn grant(&self, s: &mut State, principal: Option<String>) -> Holder {
+        s.preparing = false;
         let now = Utc::now();
-        self.expire_idle(&mut s, now);
         self.holder.send_if_modified(|h| match h {
             Holder::Agent => {
                 s.cycle = s.lease_id.as_ref().map(|_| Arc::new(()));
@@ -293,7 +365,8 @@ impl ControlGate {
     /// The person hands back; false if control already returned or closed.
     pub fn release(&self, note: Option<String>) -> bool {
         let mut s = self.state.lock().expect("state lock");
-        self.hand_back(&mut s, HandBack::Released { note })
+        let cancelled = std::mem::take(&mut s.preparing);
+        self.hand_back(&mut s, HandBack::Released { note }) || cancelled
     }
     /// The most recent hand-back, consumed once.
     pub fn take_hand_back(&self) -> Option<HandBack> {
@@ -405,7 +478,7 @@ impl ControlGate {
     }
     pub(crate) fn close_if_agent(&self) -> bool {
         let mut s = self.state.lock().expect("state lock");
-        if s.closed || !matches!(*self.holder.borrow(), Holder::Agent) {
+        if s.closed || s.preparing || !matches!(*self.holder.borrow(), Holder::Agent) {
             return false;
         }
         self.close_locked(&mut s);
@@ -417,6 +490,15 @@ impl ControlGate {
         s.lease_id = None;
         s.cycle = None;
         self.holder.send_modify(|_| {});
+    }
+}
+
+// A disconnected viewer or cancelled request never leaves admission fenced.
+struct Preparing<'a>(&'a ControlGate);
+
+impl Drop for Preparing<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("state lock").preparing = false;
     }
 }
 
@@ -432,7 +514,7 @@ mod tests {
             Some(Duration::MAX),
         ] {
             let gate = ControlGate::with_human_idle_timeout(timeout);
-            gate.take(None);
+            gate.take(None).await.unwrap();
             gate.holder.send_modify(|h| {
                 if let Holder::Human { last_input, .. } = h {
                     *last_input -= chrono::Duration::minutes(21);
@@ -451,7 +533,7 @@ mod tests {
             gate.wait_for_agent().await;
         }
         let gate = ControlGate::with_idle_timeout(Duration::from_secs(4 * 3600));
-        gate.take(None);
+        gate.take(None).await.unwrap();
         gate.holder.send_modify(|h| {
             if let Holder::Human { last_input, .. } = h {
                 *last_input -= chrono::Duration::hours(5);
@@ -462,12 +544,12 @@ mod tests {
         assert_eq!(gate.take_hand_back(), Some(HandBack::Idle));
     }
 
-    #[test]
-    fn conditional_close_rechecks_holder_without_mutating_a_refusal() {
+    #[tokio::test]
+    async fn conditional_close_rechecks_holder_without_mutating_a_refusal() {
         let gate = ControlGate::new();
         let lease = gate.acquire("a").unwrap();
         assert_eq!(gate.holder(), Holder::Agent); // A caller's stale snapshot.
-        let human = gate.take(Some("viewer".into()));
+        let human = gate.take(Some("viewer".into())).await.unwrap();
         let handoff = gate.handoff("a").unwrap();
         let rx = gate.subscribe();
         assert!(!gate.close_if_agent());
@@ -482,36 +564,40 @@ mod tests {
         assert!(gate.is_closed());
         assert!(gate.lease().is_none());
         assert_eq!(gate.acquire("a").unwrap_err().code(), "closed");
-        assert_eq!(gate.take(None), Holder::Agent);
+        assert!(matches!(gate.take(None).await, Err(Error::Closed)));
         assert!(!gate.close_if_agent());
     }
 
-    #[test]
-    fn conditional_close_and_take_have_one_atomic_winner() {
+    #[tokio::test]
+    async fn conditional_close_and_take_have_one_atomic_winner() {
         for _ in 0..64 {
             let gate = ControlGate::new();
-            let barrier = std::sync::Barrier::new(2);
-            let (closed, holder) = std::thread::scope(|s| {
-                let close = s.spawn(|| {
-                    barrier.wait();
-                    gate.close_if_agent()
-                });
-                barrier.wait();
-                let holder = gate.take(None);
-                (close.join().unwrap(), holder)
+            let other = gate.clone();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let ready = barrier.clone();
+            let close = tokio::spawn(async move {
+                ready.wait().await;
+                other.close_if_agent()
             });
+            barrier.wait().await;
+            let holder = gate.take(None).await;
+            let closed = close.await.unwrap();
             assert_eq!(gate.is_closed(), closed);
-            assert_eq!(matches!(holder, Holder::Agent), closed);
-            assert_eq!(gate.holder(), holder);
+            if closed {
+                assert!(matches!(holder, Err(Error::Closed)));
+            } else {
+                assert_eq!(gate.holder(), holder.unwrap());
+                assert!(gate.human_may_input());
+            }
         }
     }
 
-    #[test]
-    fn agent_is_refused_while_a_person_holds_control_and_resumes_on_release() {
+    #[tokio::test]
+    async fn agent_is_refused_while_a_person_holds_control_and_resumes_on_release() {
         let gate = ControlGate::new();
         assert!(gate.check_agent().is_ok());
         assert!(!gate.human_may_input());
-        gate.take(Some("viewer".into()));
+        gate.take(Some("viewer".into())).await.unwrap();
         let err = gate.check_agent().unwrap_err();
         assert_eq!(err.code(), "human-in-control");
         assert!(gate.human_may_input());
@@ -530,15 +616,15 @@ mod tests {
         // agent holding control, but the count moved.
         let mut rx = gate.subscribe();
         rx.borrow_and_update();
-        gate.take(None);
+        gate.take(None).await.unwrap();
         gate.release(None);
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), Holder::Agent);
         assert_eq!(gate.hand_backs(), 2);
     }
 
-    #[test]
-    fn one_principal_holds_the_lease_until_it_releases() {
+    #[tokio::test]
+    async fn one_principal_holds_the_lease_until_it_releases() {
         let gate = ControlGate::new();
         assert!(gate.check("a").is_err(), "no lease yet");
         let lease = gate.acquire("a").unwrap();
@@ -553,7 +639,7 @@ mod tests {
         assert!(!gate.release_lease("b"), "only the holder releases");
         assert_eq!(gate.lease().map(|l| l.principal), Some("a".into()));
         // A person's control applies to the holder; others still see the lease.
-        gate.take(None);
+        gate.take(None).await.unwrap();
         assert_eq!(gate.check("a").unwrap_err().code(), "human-in-control");
         assert_eq!(gate.check("b").unwrap_err().code(), "leased");
         gate.release(None);
@@ -564,8 +650,8 @@ mod tests {
         assert!(gate.acquire(" ").is_err());
     }
 
-    #[test]
-    fn pointer_is_whatever_moved_it_last() {
+    #[tokio::test]
+    async fn pointer_is_whatever_moved_it_last() {
         let gate = ControlGate::new();
         assert_eq!(gate.pointer(), None);
         gate.note_pointer(10.0, 20.0);
@@ -576,7 +662,7 @@ mod tests {
     #[tokio::test]
     async fn idle_person_hands_back_automatically() {
         let gate = ControlGate::with_idle_timeout(Duration::from_millis(60));
-        gate.take(None);
+        gate.take(None).await.unwrap();
         assert!(gate.check_agent().is_err());
         tokio::time::timeout(Duration::from_secs(2), gate.wait_for_agent())
             .await
@@ -584,28 +670,28 @@ mod tests {
         assert!(gate.check_agent().is_ok());
         assert_eq!(gate.take_hand_back(), Some(HandBack::Idle));
     }
-    #[test]
-    fn handoff_is_bound_to_cycle_lease_generation_and_session() {
+    #[tokio::test]
+    async fn handoff_is_bound_to_cycle_lease_generation_and_session() {
         let g = ControlGate::new();
         assert!(matches!(g.handoff("a"), Err(Error::Refused(_))));
         g.acquire("a").unwrap();
         assert!(matches!(g.handoff("a"), Err(Error::StaleHandoff)));
-        g.take(None);
+        g.take(None).await.unwrap();
         let old = g.handoff("a").unwrap();
         g.acquire("a").unwrap(); // same live lease is stable
-        g.take(Some("human".into())); // activity is not a new cycle
+        g.take(Some("human".into())).await.unwrap(); // activity is not a new cycle
         g.check_handoff(&old).unwrap();
         assert!(matches!(g.check("a"), Err(Error::HumanInControl { .. })));
         assert!(matches!(g.handoff("b"), Err(Error::Leased { .. })));
         let other = ControlGate::new();
         other.acquire("a").unwrap();
-        other.take(None);
+        other.take(None).await.unwrap();
         assert!(matches!(
             other.check_handoff(&old),
             Err(Error::StaleHandoff)
         ));
         g.release(None);
-        g.take(None);
+        g.take(None).await.unwrap();
         assert!(matches!(g.complete_handoff(&old), Err(Error::StaleHandoff)));
         assert!(matches!(g.holder(), Holder::Human { .. }));
         let current = g.handoff("a").unwrap();
@@ -618,15 +704,15 @@ mod tests {
         // Reacquiring a lease cannot reinterpret an already-running takeover.
         assert!(matches!(g.handoff("a"), Err(Error::StaleHandoff)));
         g.release(None);
-        g.take(None);
+        g.take(None).await.unwrap();
         g.check_handoff(&g.handoff("a").unwrap()).unwrap();
     }
 
-    #[test]
-    fn only_one_concurrent_completion_and_reasons_are_distinct() {
+    #[tokio::test]
+    async fn only_one_concurrent_completion_and_reasons_are_distinct() {
         let g = ControlGate::new();
         g.acquire("a").unwrap();
-        g.take(None);
+        g.take(None).await.unwrap();
         let t = g.handoff("a").unwrap();
         let winners = std::thread::scope(|s| {
             let jobs: Vec<_> = (0..16)
@@ -640,7 +726,7 @@ mod tests {
         assert_eq!(g.hand_backs(), 1);
         assert_eq!(g.take_hand_back(), Some(HandBack::Confirmed));
         assert!(g.check("a").is_ok());
-        g.take(None);
+        g.take(None).await.unwrap();
         g.release(Some("done".into()));
         assert_eq!(
             g.take_hand_back(),
@@ -651,11 +737,11 @@ mod tests {
         assert_eq!(g.hand_backs(), 2);
     }
 
-    #[test]
-    fn idle_and_closure_revoke_receipts_without_confirming() {
+    #[tokio::test]
+    async fn idle_and_closure_revoke_receipts_without_confirming() {
         let g = ControlGate::with_idle_timeout(Duration::from_secs(60));
         g.acquire("a").unwrap();
-        g.take(None);
+        g.take(None).await.unwrap();
         let t = g.handoff("a").unwrap();
         // Advance the exact input deadline deterministically, without sleeping.
         g.holder.send_modify(|h| {
@@ -665,7 +751,7 @@ mod tests {
         });
         assert!(matches!(g.complete_handoff(&t), Err(Error::StaleHandoff)));
         assert_eq!(g.take_hand_back(), Some(HandBack::Idle));
-        g.take(None);
+        g.take(None).await.unwrap();
         let t = g.handoff("a").unwrap();
         g.close();
         assert!(matches!(g.check_handoff(&t), Err(Error::Closed)));

@@ -113,7 +113,6 @@ impl BrowserConfig {
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             "--password-store=basic".into(),
-            "--disable-blink-features=AutomationControlled".into(),
             "--start-maximized".into(),
             format!("--accept-lang={}", fp.accept_language()),
             format!(
@@ -157,6 +156,8 @@ impl BrowserConfig {
         cmd.envs(self.extra_env.iter().cloned())
             .envs(desktop_env.iter().cloned())
             .envs(fp.launch_env())
+            // LC_ALL takes precedence over LANG even when inherited from a wrapper.
+            .env_remove("LC_ALL")
             .env_remove("AGENT_TRACEPARENT");
         // Explicit session bus configuration wins over inherited or caller-provided
         // discovery hints. An empty address disables host session-bus discovery.
@@ -774,6 +775,7 @@ pub struct Web {
     webauthn_proxy_active: Arc<AtomicBool>,
     webmcp_registry: String,
     webmcp_discovery: Option<webmcp::Discovery>,
+    webmcp_worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 // Inputs are serialized as an argument, never interpolated into source.
@@ -813,11 +815,13 @@ impl Web {
     ) -> Result<crate::PageEvidence> {
         let refused = || Error::Refused("handoff document unreadable or replaced".into());
         let target = self.active.clone().ok_or_else(refused)?;
-        let info = self.cdp.call("Target.getTargetInfo", json!({})).await?;
+        let mut cdp = Cdp::connect(self.cdp.endpoint()).await?;
+        cdp.attach(&target).await?;
+        let info = cdp.call("Target.getTargetInfo", json!({})).await?;
         if info["targetInfo"]["targetId"].as_str() != Some(target.as_str()) {
             return Err(refused());
         }
-        let before = self.cdp.call("Page.getFrameTree", json!({})).await?;
+        let before = cdp.call("Page.getFrameTree", json!({})).await?;
         let frame = &before["frameTree"]["frame"];
         let id = frame["id"]
             .as_str()
@@ -830,8 +834,7 @@ impl Web {
         {
             return Err(refused());
         }
-        let world = self
-            .cdp
+        let world = cdp
             .call(
                 "Page.createIsolatedWorld",
                 json!({
@@ -840,8 +843,7 @@ impl Web {
             )
             .await?;
         let context = world["executionContextId"].as_i64().ok_or_else(refused)?;
-        let read = self
-            .cdp
+        let read = cdp
             .call(
                 "Runtime.callFunctionOn",
                 json!({
@@ -859,7 +861,7 @@ impl Web {
         let value = read["result"].get("value").cloned().ok_or_else(refused)?;
         let mut evidence: crate::PageEvidence =
             serde_json::from_value(value).map_err(|_| refused())?;
-        let after = self.cdp.call("Page.getFrameTree", json!({})).await?;
+        let after = cdp.call("Page.getFrameTree", json!({})).await?;
         let current = &after["frameTree"]["frame"];
         if frame["id"] != current["id"]
             || frame["loaderId"] != current["loaderId"]
@@ -870,6 +872,73 @@ impl Web {
         }
         evidence.target_id = target;
         Ok(evidence)
+    }
+
+    /// Called only with agent admission fenced and its web operations drained.
+    pub(crate) async fn suspend_for_human(&mut self) {
+        self.drain_webmcp_worker().await;
+        if self.cdp.is_connected() {
+            soft("cdp_release_keys", self.release_keys().await);
+            self.held.clear();
+            self.drop_refs("human takeover; take a new snapshot");
+            self.cdp.disconnect().await;
+        }
+    }
+
+    /// Open directly at the destination, without attaching an automation
+    /// session, running page scripts, or touching the previous tab.
+    pub(crate) async fn clean_human_tab(&mut self, url: &str) -> Result<()> {
+        let mut cdp = Cdp::connect(self.cdp.endpoint()).await?;
+        let result = cdp
+            .call(
+                "Target.createTarget",
+                json!({"url": url, "background": false}),
+            )
+            .await?;
+        self.active = Some(
+            result["targetId"]
+                .as_str()
+                .ok_or_else(|| Error::protocol("createTarget returned no id"))?
+                .to_owned(),
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn resume_after_human(&mut self) -> Result<()> {
+        if self.cdp.is_connected() {
+            return Ok(());
+        }
+        let mut cdp = Cdp::connect(self.cdp.endpoint()).await?;
+        cdp.call("Target.setDiscoverTargets", json!({"discover": true}))
+            .await?;
+        let pages = cdp.pages().await?;
+        let ids: Vec<_> = pages
+            .iter()
+            .filter_map(|p| p["targetId"].as_str())
+            .collect();
+        let target = self
+            .active
+            .as_deref()
+            .filter(|id| ids.contains(id))
+            .or_else(|| ids.first().copied());
+        if let Some(target) = target {
+            Self::attach_automation(&mut cdp, target).await?;
+            self.active = Some(target.to_owned());
+        } else {
+            self.active = None;
+        }
+        self.cdp = cdp;
+        self.recovery_attempted = false;
+        self.cdp_reconnects = self.cdp_reconnects.saturating_add(1);
+        Ok(())
+    }
+
+    async fn attach_automation(cdp: &mut Cdp, target: &str) -> Result<()> {
+        cdp.attach(target).await?;
+        for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
+            cdp.call(domain, json!({})).await?;
+        }
+        Ok(())
     }
 
     /// Connect to the browser endpoint and attach to its first tab.
@@ -888,6 +957,7 @@ impl Web {
             webauthn_proxy_active: Arc::new(AtomicBool::new(false)),
             webmcp_registry: webmcp::random_key()?,
             webmcp_discovery: None,
+            webmcp_worker: None,
         };
         web.browser_call("Target.setDiscoverTargets", json!({ "discover": true }))
             .await?;
@@ -1146,12 +1216,9 @@ impl Web {
         self.held.clear();
         self.browser_call("Target.activateTarget", json!({ "targetId": id }))
             .await?;
-        self.cdp.attach(id).await?;
+        Self::attach_automation(&mut self.cdp, id).await?;
         self.active = Some(id.to_string());
         self.drop_refs("another tab was selected");
-        for domain in ["Page.enable", "DOM.enable", "Accessibility.enable"] {
-            self.cdp.call(domain, json!({})).await?;
-        }
         self.capture.sessions(&mut self.cdp).await?;
         self.focus_page().await
     }
@@ -2232,6 +2299,23 @@ mod tests {
         assert!(a.contains(&"--user-data-dir=/profiles/p/user-data".to_string()));
         let joined = a.join(" ");
         assert!(!joined.contains("headless") && !joined.contains("enable-automation"));
+    }
+
+    #[test]
+    fn default_launch_does_not_change_automation_disclosure_or_enable_extension_debugging() {
+        let fp = Fingerprint::generate("p", &FingerprintDefaults::default());
+        let cfg = BrowserConfig::new("chromium");
+        let args = cfg.args(Path::new("profile"), &fp, None, "about:blank");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--disable-blink-features=AutomationControlled")
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == BrowserConfig::EXTENSION_DEBUGGING_FLAG)
+        );
     }
 
     #[test]

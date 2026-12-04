@@ -24,6 +24,10 @@ async fn fixture(gate: Arc<ControlGate>, fault: Fault) -> (Mutex<Web>, Arc<StdMu
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let recorded = calls.clone();
     tokio::spawn(async move {
+        // The automation connection is idle. Only the supervisor's short-lived
+        // connection may attach and issue the evidence commands below.
+        let (idle, _) = listener.accept().await.unwrap();
+        let _idle = tokio_tungstenite::accept_async(idle).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         let mut frames = 0;
@@ -44,7 +48,7 @@ async fn fixture(gate: Arc<ControlGate>, fault: Fault) -> (Mutex<Web>, Arc<StdMu
                     match fault {
                         Fault::NewCycle => {
                             gate.release(None);
-                            gate.take(None);
+                            gate.take(None).await.unwrap();
                         }
                         Fault::NewLease => {
                             gate.release_lease("a");
@@ -72,8 +76,7 @@ async fn fixture(gate: Arc<ControlGate>, fault: Fault) -> (Mutex<Web>, Arc<StdMu
             }
         }
     });
-    let mut cdp = Cdp::connect(&endpoint).await.unwrap();
-    cdp.attach("page").await.unwrap();
+    let cdp = Cdp::connect(&endpoint).await.unwrap();
     (
         Mutex::new(Web {
             cdp,
@@ -89,21 +92,22 @@ async fn fixture(gate: Arc<ControlGate>, fault: Fault) -> (Mutex<Web>, Arc<StdMu
             webauthn_proxy_active: Arc::new(AtomicBool::new(false)),
             webmcp_registry: webmcp::random_key().unwrap(),
             webmcp_discovery: None,
+            webmcp_worker: None,
         }),
         calls,
     )
 }
 
-fn gate() -> Arc<ControlGate> {
+async fn gate() -> Arc<ControlGate> {
     let g = ControlGate::new();
     g.acquire("a").unwrap();
-    g.take(None);
+    g.take(None).await.unwrap();
     g
 }
 
 #[tokio::test]
 async fn handoff_read_is_fixed_scoped_and_does_not_unlock_until_confirmed() {
-    let g = gate();
+    let g = gate().await;
     let (web, calls) = fixture(g.clone(), Fault::None).await;
     let h = Handoff::new(&g, &web, g.handoff("a").unwrap());
     let obs = h.observe(&["#challenge"]).await.unwrap();
@@ -154,7 +158,7 @@ async fn handoff_read_fails_closed_on_partial_or_changed_evidence() {
         Fault::NewLease,
         Fault::Closed,
     ] {
-        let g = gate();
+        let g = gate().await;
         let (web, _) = fixture(g.clone(), fault).await;
         let h = Handoff::new(&g, &web, g.handoff("a").unwrap());
         let result = h.observe(&["#challenge"]).await;
@@ -179,7 +183,7 @@ async fn handoff_read_fails_closed_on_partial_or_changed_evidence() {
 #[tokio::test]
 async fn handoff_waiting_for_web_cannot_read_a_new_cycle_or_closed_session() {
     for close in [false, true] {
-        let g = gate();
+        let g = gate().await;
         let (web, calls) = fixture(g.clone(), Fault::None).await;
         let h = Handoff::new(&g, &web, g.handoff("a").unwrap());
         let lock = web.lock().await;
@@ -190,20 +194,20 @@ async fn handoff_waiting_for_web_cannot_read_a_new_cycle_or_closed_session() {
             g.close();
         } else {
             g.release(None);
-            g.take(None);
+            g.take(None).await.unwrap();
         }
         drop(lock);
         assert!(matches!(
             pending.await,
             Err(Error::Closed | Error::StaleHandoff)
         ));
-        assert_eq!(calls.lock().unwrap().len(), 1); // setup only; no evidence read
+        assert!(calls.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 async fn handoff_invalid_selector_bounds_do_not_issue_cdp_reads() {
-    let g = gate();
+    let g = gate().await;
     let (web, calls) = fixture(g.clone(), Fault::None).await;
     let h = Handoff::new(&g, &web, g.handoff("a").unwrap());
     for selectors in [vec![""], vec!["a"; 33]] {
@@ -216,5 +220,5 @@ async fn handoff_invalid_selector_bounds_do_not_issue_cdp_reads() {
         h.observe(&[&"a".repeat(1025)]).await,
         Err(Error::InvalidInput(_))
     ));
-    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(calls.lock().unwrap().is_empty());
 }

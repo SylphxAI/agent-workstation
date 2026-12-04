@@ -174,6 +174,20 @@ async fn main_realm(cdp: &mut Cdp, doc: &Document) -> Result<String> {
 }
 
 impl Web {
+    // A caller can drop an operation while its worker sends a bounded abort.
+    // Keep ownership of that worker so a takeover can wait for its CDP
+    // connection to be gone before granting human input.
+    pub(super) async fn drain_webmcp_worker(&mut self) {
+        if let Some(worker) = &mut self.webmcp_worker {
+            if let Err(error) = worker.await
+                && !error.is_cancelled()
+            {
+                crate::telemetry::fault("webmcp_worker", &Error::protocol(error.to_string()));
+            }
+            self.webmcp_worker = None;
+        }
+    }
+
     /// Discover tools afresh. A new discovery invalidates the prior references.
     /// An open JavaScript modal interrupts discovery without dismissing it.
     pub async fn webmcp_list(&mut self) -> Result<WebMcpDiscovery> {
@@ -278,7 +292,8 @@ impl Web {
         let (mut tx, rx) = oneshot::channel();
         // A short-lived attachment lets us abort even after the caller drops
         // the future. Limit untrusted CDP messages on this socket only.
-        let worker = tokio::spawn(async move {
+        self.drain_webmcp_worker().await;
+        self.webmcp_worker = Some(tokio::spawn(async move {
             let setup = async {
                 let mut cdp = Cdp::connect_bounded(&endpoint, Some(512 * 1024))
                     .await
@@ -301,6 +316,8 @@ impl Web {
                     Err(_) => { let _ = tx.send(Err(timeout_error())); return; }
                 }
             };
+            // Use the browser-reported committed origin when filtering tool sources.
+            payload["origin"] = json!(&doc.origin);
             payload["timeout"] = json!(
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -335,19 +352,21 @@ impl Web {
             if let Some(result) = result {
                 let _ = tx.send(result);
             }
-        });
-        tokio::select! {
+        }));
+        let result = tokio::select! {
             biased;
             dialog = self.cdp.wait_dialog() => {
                 // Only the primary Page session receives dialog events. Drop
                 // the attachment without awaiting JS in the blocked renderer.
-                worker.abort();
-                let _ = worker.await;
-                dialog?;
-                Err(Error::DialogOpen)
+                if let Some(worker) = &self.webmcp_worker {
+                    worker.abort();
+                }
+                dialog.and(Err(Error::DialogOpen))
             }
-            result = rx => result.map_err(|_| failed())?,
-        }
+            result = rx => result.map_err(|_| failed()).and_then(|result| result),
+        };
+        self.drain_webmcp_worker().await;
+        result
     }
 }
 

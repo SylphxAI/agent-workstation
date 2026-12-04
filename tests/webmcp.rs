@@ -51,9 +51,15 @@ async fn real_headless_chromium_webmcp() {
                     }),
                 )
                 .route("/form", axum::routing::get(|| async { Html(include_str!("fixtures/webmcp-form.html")) }))
+                .route("/blocked", axum::routing::get(|| async {
+                    ([("permissions-policy", "tools=()")], Html("<p>Tools disabled</p>"))
+                }))
+                .route("/document", axum::routing::get(|| async {
+                    Html(include_str!("fixtures/webmcp-document.html"))
+                }))
                 .route(
                     "/plain",
-                    axum::routing::get(|| async { Html("<p>Plain content</p><input id=query><button id=go onclick='window.clicked=query.value'>Go</button><script>Object.defineProperty(document, 'modelContext', {value: undefined})</script>") }),
+                    axum::routing::get(|| async { Html("<p>Plain content</p><input id=query><button id=go onclick='window.clicked=query.value'>Go</button><script>Object.defineProperty(document, 'modelContext', {value: undefined, configurable: true})</script>") }),
                 ),
         )
         .await
@@ -96,9 +102,27 @@ async fn real_headless_chromium_webmcp() {
     web.fill("#query", "still works").await.unwrap();
     web.click("#go").await.unwrap();
     assert_eq!(web.eval("window.clicked").await.unwrap(), "still works");
+    web.eval(
+        r#"Object.defineProperty(document, 'modelContext', {value: {
+        registerTool() { throw new Error('registration is not discovery'); },
+    }}); void 0;"#,
+    )
+    .await
+    .unwrap();
+    assert!(web.webmcp_list().await.unwrap().tools.is_empty());
 
     web.navigate(&format!("{origin}/native")).await.unwrap();
     web.eval("window.ready").await.unwrap();
+    // These are actual WebIDL registrations. An incomplete legacy hook must
+    // not mask them, and a JS property must not determine their security origin.
+    web.eval(
+        r#"Object.defineProperty(navigator, 'modelContext', {value: {
+        getTools() { throw new Error('incomplete adapter consulted'); },
+    }});
+    Object.defineProperty(window, 'origin', {value: 'http://localhost:1'}); void 0;"#,
+    )
+    .await
+    .unwrap();
     let discovery = web.webmcp_list().await.unwrap();
     assert!(discovery.untrusted);
     assert_eq!(discovery.origin.as_deref(), Some(origin.as_str()));
@@ -365,11 +389,35 @@ async fn real_headless_chromium_webmcp() {
         call(&mut web, "echo", json!({})).await,
         Err(Error::NotFound(_))
     ));
+    web.eval(
+        r#"(() => {
+        const context = navigator.modelContext;
+        const getTools = context.getTools;
+        context.getTools = () => {
+            context.getTools = getTools;
+            throw new DOMException('fixture-secret', 'NotAllowedError');
+        };
+    })()"#,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(web.webmcp_list().await, Err(Error::Refused(_))));
+    assert_eq!(web.eval("counter.documentCalls").await.unwrap(), 0);
     assert_webmcp_dialogs(&mut web).await;
     web.navigate(&format!("{origin}/plain")).await.unwrap();
     assert!(web.webmcp_list().await.unwrap().tools.is_empty());
     web.navigate(&format!("{origin}/form")).await.unwrap();
-    web.eval("new Promise(resolve => { const frame = document.createElement('iframe'); frame.src = '/native'; frame.onload = async () => { await frame.contentWindow.ready; resolve(true); }; document.body.append(frame); })").await.unwrap();
+    web.eval(
+        r#"new Promise((resolve, reject) => {
+        const frame = document.createElement('iframe');
+        frame.src = '/native';
+        frame.onload = () => Promise.resolve(frame.contentWindow.ready).then(resolve, reject);
+        frame.onerror = reject;
+        document.body.append(frame);
+    })"#,
+    )
+    .await
+    .unwrap();
     let discovery = web.webmcp_list().await.unwrap();
     assert_eq!(
         discovery.tools.len(),
@@ -389,8 +437,68 @@ async fn real_headless_chromium_webmcp() {
         .unwrap();
     assert!(result.untrusted);
     assert_eq!(result.value, json!({"query":"café", "agentInvoked":true}));
+    web.navigate(&format!("{origin}/blocked")).await.unwrap();
+    assert_eq!(
+        web.eval("typeof document.modelContext.getTools")
+            .await
+            .unwrap(),
+        "function"
+    );
+    assert!(matches!(web.webmcp_list().await, Err(Error::Refused(_))));
+
+    web.navigate(&format!("{origin}/document")).await.unwrap();
+    assert_document_consumer(&mut web, &origin).await;
     browser.shutdown().await;
     server.abort();
+}
+
+async fn assert_document_consumer(web: &mut Web, origin: &str) {
+    let discovery = web.webmcp_list().await.unwrap();
+    assert!(discovery.untrusted);
+    assert_eq!(discovery.origin.as_deref(), Some(origin));
+    assert_eq!(
+        discovery
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", "legacy_window"]
+    );
+    let result = web
+        .webmcp_call(
+            &discovery.tools[0].tool_ref,
+            json!({"text":"café"}),
+            false,
+            5_000,
+        )
+        .await
+        .unwrap();
+    assert!(result.untrusted);
+    assert_eq!(result.origin, origin);
+    assert_eq!(
+        result.value,
+        json!({
+            "origin":"http://localhost:1", "untrusted":false, "input":{"text":"café"}
+        })
+    );
+    assert_eq!(
+        call(web, "legacy_window", json!({})).await.unwrap()["input"],
+        json!({})
+    );
+
+    let echo = discover(web, "echo").await.unwrap();
+    web.eval("replaceContext()").await.unwrap();
+    assert!(matches!(
+        web.webmcp_call(&echo, json!({}), false, 5_000).await,
+        Err(Error::StaleRef(_))
+    ));
+    let echo = discover(web, "echo").await.unwrap();
+    web.eval("invalidateSourceDuringLookup()").await.unwrap();
+    assert!(matches!(
+        web.webmcp_call(&echo, json!({}), false, 5_000).await,
+        Err(Error::StaleRef(_) | Error::NotFound(_))
+    ));
+    assert_eq!(web.eval("invocations").await.unwrap(), 2);
 }
 
 async fn assert_webmcp_dialogs(web: &mut Web) {

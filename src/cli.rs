@@ -382,6 +382,9 @@ pub enum TakeoverCommand {
         /// Optional audit label naming the human operator.
         #[arg(long)]
         label: Option<String>,
+        /// Open this URL in a fresh tab of the same browser profile.
+        #[arg(long, value_name = "URL")]
+        clean_tab: Option<String>,
     },
     /// End human takeover and return control to the agent.
     End {

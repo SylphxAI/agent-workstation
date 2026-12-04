@@ -163,6 +163,157 @@ async fn eval(cdp: &mut Cdp, expression: &str) -> Value {
         .clone()
 }
 
+#[tokio::test]
+async fn launch_applies_explicit_region_to_an_existing_profile() {
+    if !headful() {
+        return;
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let mut cfg = config(profile.path(), runtime.path());
+    let before = cfg.profile.fingerprint(&Default::default()).unwrap();
+    cfg.regional = agent_workstation::RegionalOverrides {
+        timezone: Some("Europe/London".into()),
+        languages: Some(vec!["en-GB".into(), "en".into()]),
+    };
+    cfg.browser
+        .extra_env
+        .push(("LC_ALL".into(), "C.UTF-8".into()));
+    // Capture only locale keys in the launch environment, before exec. Some
+    // sandboxed runners do not expose a child's environment via procfs.
+    let launch_env = runtime.path().join("launch-env");
+    cfg.browser.wrapper = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"receipt="$1"; shift; printf '%s
+' "$TZ" "$LANG" "$LANGUAGE" "${LC_ALL-unset}" "$@" > "$receipt"; exec "$@""#
+            .into(),
+        "capture-regional-env".into(),
+        launch_env.to_str().unwrap().into(),
+    ];
+    let path = cfg.profile.fingerprint_path();
+    let desk = DesktopSession::start(cfg).await.unwrap();
+    let a = desk.lease("locale").unwrap();
+    a.navigate(&serve().await).await.unwrap();
+    assert_eq!(
+        a.eval("Intl.DateTimeFormat().resolvedOptions().timeZone")
+            .await
+            .unwrap(),
+        "Europe/London"
+    );
+    assert_eq!(
+        a.eval("Array.from(navigator.languages)").await.unwrap(),
+        json!(["en-GB", "en"])
+    );
+    let receipt = std::fs::read_to_string(launch_env).unwrap();
+    let receipt: Vec<_> = receipt.lines().collect();
+    assert_eq!(
+        &receipt[..4],
+        ["Europe/London", "en_GB.UTF-8", "en_GB:en", "unset"]
+    );
+    for flag in ["--lang=en-GB", "--accept-lang=en-GB,en"] {
+        assert!(receipt[4..].contains(&flag), "missing {flag}");
+    }
+    let saved = agent_workstation::Fingerprint::read(&path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, *desk.fingerprint());
+    assert_eq!(saved.seed, before.seed);
+    assert_eq!(desk.size(), (before.screen_width, before.screen_height));
+    desk.close().await;
+}
+
+#[tokio::test]
+async fn clean_tab_grants_exclusive_human_control_then_resumes_agent() {
+    use agent_workstation::{Holder, TakeoverTarget};
+    use tower::ServiceExt as _;
+    if !headful() {
+        return;
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let mut cfg = config(profile.path(), runtime.path());
+    cfg.takeover = Some(Default::default());
+    let desk = DesktopSession::start(cfg).await.unwrap();
+    let a = desk.lease("operator").unwrap();
+    let url = serve().await;
+    a.navigate(&url).await.unwrap();
+    a.fill("#q", "original tab only").await.unwrap();
+    let id = a.tabs().await.unwrap()[0].id.clone();
+    let mut monitor = browser_observer(profile.path()).await;
+    async fn attached(cdp: &mut Cdp, id: &str) -> bool {
+        cdp.call("Target.getTargetInfo", json!({"targetId": id}))
+            .await
+            .unwrap()["targetInfo"]["attached"]
+            .as_bool()
+            .unwrap()
+    }
+    assert!(attached(&mut monitor, &id).await);
+    let router = desk.takeover_router().unwrap();
+    let auth_url = desk.takeover_url().unwrap();
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/take?{}", auth_url.query().unwrap()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(router.oneshot(request).await.unwrap().status(), 200);
+    assert!(desk.gate().human_may_input());
+    assert!(!attached(&mut monitor, &id).await);
+    assert_eq!(
+        a.eval("document.title").await.unwrap_err().code(),
+        "human-in-control"
+    );
+    assert!(desk.gate().release(None));
+    assert_eq!(a.current_url().await.unwrap(), url);
+    assert!(attached(&mut monitor, &id).await);
+    assert!(
+        desk.take_human_control(
+            None,
+            TakeoverTarget::CleanTab {
+                url: "file:///etc/hosts".into()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(desk.gate().holder(), Holder::Agent);
+
+    let clean = format!("{url}clean");
+    assert!(matches!(
+        desk.take_human_control(None, TakeoverTarget::CleanTab { url: clean.clone() })
+            .await
+            .unwrap(),
+        Holder::Human { .. }
+    ));
+    let tabs = monitor.pages().await.unwrap();
+    assert_eq!(tabs.len(), 2);
+    let clean_id = tabs.iter().find(|t| t["targetId"] != id).unwrap()["targetId"]
+        .as_str()
+        .unwrap();
+    assert!(!attached(&mut monitor, &id).await);
+    assert!(!attached(&mut monitor, clean_id).await);
+    assert!(
+        desk.take_human_control(None, TakeoverTarget::CleanTab { url: clean.clone() })
+            .await
+            .is_err()
+    );
+    assert_eq!(monitor.pages().await.unwrap().len(), 2);
+    assert!(desk.gate().release(Some("done".into())));
+    expect_url(&a, &clean).await;
+    assert!(attached(&mut monitor, clean_id).await);
+    assert_eq!(
+        a.eval("document.getElementById('q').value").await.unwrap(),
+        ""
+    );
+    assert_eq!(a.eval("window.keys.length").await.unwrap(), 0);
+    a.select_tab(&id).await.unwrap();
+    assert_eq!(
+        a.eval("document.getElementById('q').value").await.unwrap(),
+        "original tab only"
+    );
+    desk.close().await;
+}
+
 /// Observe a navigation's outcome; never repeat input.
 async fn expect_url(a: &Agent<'_>, expected: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -507,7 +658,7 @@ async fn conditional_close_preserves_takeover_and_drains_admitted_work() {
 
     // A caller's Agent snapshot is no longer authoritative after take().
     assert_eq!(desk.gate().holder(), agent_workstation::Holder::Agent);
-    let human = desk.gate().take(Some("viewer".into()));
+    let human = desk.gate().take(Some("viewer".into())).await.unwrap();
     assert!(!desk.close_if_agent().await);
     assert!(!desk.is_closed());
     assert_eq!(desk.gate().holder(), human);
@@ -570,7 +721,7 @@ async fn one_agent_holds_a_desktop_and_close_waits_for_calls() {
     );
     assert_eq!(desk.leaseholder().unwrap().principal, "agent-a");
     // A person's control pauses the holder.
-    desk.gate().take(None);
+    desk.gate().take(None).await.unwrap();
     assert!(matches!(
         a.read().await.unwrap_err(),
         Error::HumanInControl { .. }
@@ -849,7 +1000,7 @@ async fn supervisor_observes_live_properties_without_agent_access_or_input() {
         "[document.hasFocus(), document.activeElement.id, window.keys.length, window.inputEvents]",
     )
     .await;
-    session.gate().take(None);
+    session.gate().take(None).await.unwrap();
     let h = session.handoff("agent-a").unwrap();
     assert!(matches!(
         a.current_url().await,
@@ -925,7 +1076,7 @@ async fn supervisor_observes_live_properties_without_agent_access_or_input() {
         a.click(next.as_str()).await,
         Err(Error::StaleRef(_))
     ));
-    session.gate().take(None);
+    session.gate().take(None).await.unwrap();
     let old = session
         .handoff("agent-a")
         .unwrap()
@@ -933,7 +1084,7 @@ async fn supervisor_observes_live_properties_without_agent_access_or_input() {
         .await
         .unwrap();
     session.gate().release(None);
-    session.gate().take(None);
+    session.gate().take(None).await.unwrap();
     assert!(matches!(old.complete(), Err(Error::StaleHandoff)));
     let current = session
         .handoff("agent-a")
@@ -1038,7 +1189,7 @@ async fn browser_exit_guidance_follows_the_holder_without_restarting() {
             true
         );
         if human_first {
-            desk.gate().take(None);
+            desk.gate().take(None).await.unwrap();
         }
         // Kill only this disposable session's validated browser main process.
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
@@ -1143,7 +1294,7 @@ async fn detaching_viewer_preserves_live_browser_and_revokes_old_credentials() {
         panic!("expected a desktop keyframe");
     };
     assert_eq!(&frame[..4], &[0; 4]); // first frame sequence
-    session.gate().take(None);
+    session.gate().take(None).await.unwrap();
     assert!(matches!(
         agent.eval("window.testState").await,
         Err(Error::HumanInControl { .. })
@@ -1301,7 +1452,7 @@ async fn manages_unpackaged_extension_and_respects_control_gate() {
             .any(|ext| ext["id"] == id)
     );
 
-    desk.gate().take(None);
+    desk.gate().take(None).await.unwrap();
     assert!(matches!(
         a.load_unpacked_extension(extension.path(), false).await,
         Err(Error::HumanInControl { .. })
@@ -1620,10 +1771,13 @@ async fn bounded_in_context_fetch_uses_profile_and_cancels_with_control() {
             tokio::time::timeout(timeout, stalled.notified())
                 .await
                 .unwrap();
-            sess.gate().take(None);
+            sess.gate().take(None).await.unwrap();
         }
     );
-    assert!(matches!(result, Err(Error::HumanInControl { .. })));
+    assert!(matches!(
+        result,
+        Err(Error::Refused(_) | Error::HumanInControl { .. })
+    ));
     assert!(matches!(
         agent
             .fetch_in_context(&start, &origin, &hosts, 128, timeout)

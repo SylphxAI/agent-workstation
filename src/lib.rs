@@ -59,7 +59,7 @@ pub use desktop::{
     DesktopWindowRef, Frame, Input, SessionDesktopSnapshot,
 };
 pub use error::{Error, Result};
-pub use fingerprint::{Fingerprint, FingerprintDefaults};
+pub use fingerprint::{Fingerprint, FingerprintDefaults, RegionalOverrides};
 pub use gate::{ControlGate, HandBack, Holder, Lease};
 pub use handoff::{FormState, Handoff, HandoffObservation, PageEvidence, SelectorState};
 pub use platform::{
@@ -70,7 +70,7 @@ pub use profile::Profile;
 pub use proxy::Proxy;
 pub use secret::{Secret, SecretResolver};
 pub use session::{Agent, DesktopSession, MAX_HOLD, SessionConfig};
-pub use takeover::{Takeover, TakeoverConfig, TakeoverStatus};
+pub use takeover::{Takeover, TakeoverConfig, TakeoverStatus, TakeoverTarget};
 pub use webauthn::{
     AuthenticatorProtocol, AuthenticatorTransport, DEFAULT_WEBAUTHN_CEREMONY_TIMEOUT,
     MAX_WEBAUTHN_CEREMONY_TIMEOUT, PasskeyCredential, VirtualAuthenticatorId,

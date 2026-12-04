@@ -1165,7 +1165,7 @@ mod tests {
 
         // Even if a person takes control and immediately hands back, an earlier
         // ceremony lease must not survive across an intervening takeover cycle.
-        gate.take(Some("human".into()));
+        gate.take(Some("human".into())).await.unwrap();
         assert!(!watcher.is_valid());
         gate.release(None);
         assert!(!watcher.is_valid());

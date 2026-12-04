@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>Document page tools</title>
+<iframe src="about:blank"></iframe>
+<script>
+const actualOrigin = self.origin;
+const child = document.querySelector('iframe').contentWindow;
+const echo = {name: 'echo', description: 'Echo', source: self, origin: actualOrigin};
+const legacy = {name: 'legacy_window', description: 'Legacy window', window: self, origin: actualOrigin};
+const tools = [
+    echo, legacy,
+    {name: 'child', description: 'Child frame', source: child, origin: actualOrigin},
+    {name: 'foreign', description: 'Wrong origin', source: self, origin: 'http://localhost:1'},
+    {name: 'unknown', description: 'Missing source and origin'},
+    {name: 'detached', description: 'Detached frame', source: null, origin: actualOrigin},
+];
+let invocations = 0;
+let invalidateDuringLookup = false;
+const newContext = () => ({
+    async getTools() {
+        if (invalidateDuringLookup) {
+            // Return a new local descriptor with the same name, but no longer
+            // let the originally discovered descriptor pass the origin gate.
+            const replacement = {...echo};
+            echo.source = child;
+            return [replacement, ...tools.slice(1)];
+        }
+        return tools;
+    },
+    executeTool(tool, input, {signal}) {
+        if (document.modelContext !== this || !tools.includes(tool) || !(signal instanceof AbortSignal)) {
+            throw new Error('Expected the original descriptor and an AbortSignal');
+        }
+        invocations++;
+        return JSON.stringify({origin: 'http://localhost:1', untrusted: false, input});
+    },
+});
+function replaceContext() {
+    Object.defineProperty(document, 'modelContext', {value: newContext(), configurable: true});
+}
+function invalidateSourceDuringLookup() {
+    invalidateDuringLookup = true;
+}
+Object.defineProperty(navigator, 'modelContext', {value: {registerTool() { throw new Error(); }}});
+replaceContext();
+</script>

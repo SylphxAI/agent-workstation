@@ -34,8 +34,8 @@ use agent_workstation::cli::{
 use agent_workstation::telemetry::{self, Traceparent};
 use agent_workstation::{
     BrowserConfig, Button, Cookie, DesktopAction, DesktopSession, Error, Holder, Input, NodeRef,
-    Profile, Proxy, Secret, SecretResolver, SessionConfig, TreeOptions, WEBMCP_DEFAULT_TIMEOUT_MS,
-    native_adapter,
+    Profile, Proxy, Secret, SecretResolver, SessionConfig, TakeoverTarget, TreeOptions,
+    WEBMCP_DEFAULT_TIMEOUT_MS, native_adapter,
 };
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::PathRejection;
@@ -592,6 +592,8 @@ async fn takeover_status(
 #[serde(deny_unknown_fields)]
 struct TakeoverStartRequest {
     principal: Option<String>,
+    #[serde(default)]
+    target: TakeoverTarget,
 }
 
 async fn takeover_start(
@@ -599,7 +601,9 @@ async fn takeover_start(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let req: TakeoverStartRequest = optional_body(&body)?;
-    session.gate().take(req.principal);
+    session
+        .take_human_control(req.principal, req.target)
+        .await?;
     let value = serde_json::to_value(session.takeover_status()).map_err(|e| bad(e.to_string()))?;
     Ok(Json(value))
 }
@@ -1778,8 +1782,11 @@ async fn run_client(args: ClientArgs, cmd: Command) -> Result<(), String> {
                         .await?;
                     print_takeover_status(&resp, as_json)?;
                 }
-                TakeoverCommand::Start { label } => {
-                    let body = json!({ "principal": label });
+                TakeoverCommand::Start { label, clean_tab } => {
+                    let mut body = json!({ "principal": label });
+                    if let Some(url) = clean_tab {
+                        body["target"] = json!(TakeoverTarget::CleanTab { url });
+                    }
                     let resp = client
                         .checked(
                             "POST",
